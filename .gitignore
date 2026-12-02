@@ -1,0 +1,41 @@
+# Rust build artifacts (Cargo.lock is intentionally tracked for reproducible binary builds)
+/target/
+daemon/target/
+**/*.rs.bk
+
+# CMake / C++ / Qt6 / KF6 build artifacts
+build/
+**/build/
+CMakeUserPresets.json
+*.o
+*.so
+*.a
+
+# Release & documentation build artifacts
+dist/
+*.tar.gz
+*.zip
+*.pdf
+
+# Secrets, OAuth credentials & local state databases (NEVER commit)
+.env
+.env.*
+Json/
+json/
+client_secret*.json
+credentials.json
+token.json
+*.db
+*.db-wal
+*.db-shm
+*.db.bak*
+
+# Editor / OS / Internal workflow files
+.DS_Store
+.vscode/
+.idea/
+.agent
+.agents/
+.orchestrator/
+dashboard.html
+orchestrator.py

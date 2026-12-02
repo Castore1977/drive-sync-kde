@@ -1,0 +1,118 @@
+name: Build Daemon, Manuals & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+
+      - name: Run Rust tests & build release drive-syncd
+        run: |
+          cargo test --manifest-path daemon/Cargo.toml
+          cargo build --manifest-path daemon/Cargo.toml --release
+          mkdir -p dist
+          cp daemon/target/release/drive-syncd dist/drive-syncd-linux-x86_64
+          chmod +x dist/drive-syncd-linux-x86_64
+
+      - name: Install PDF tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pandoc weasyprint fonts-liberation
+
+      - name: Generate Bilingual PDF Manuals (IT & EN) & Source Archive
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+
+          # Italian complete manual
+          {
+            cat docs/it/installazione.md
+            printf '\n\n<div class="page-break"></div>\n\n'
+            cat docs/it/guida-uso.md
+          } > dist/manuale_it.md
+
+          pandoc dist/manuale_it.md \
+            --from=gfm --to=html5 --standalone --embed-resources \
+            --toc --toc-depth=2 \
+            --metadata title="DriveSyncKDE — Manuale Completo (${TAG})" \
+            --css=.github/pdf-style.css \
+            -o dist/manuale_it.html
+          weasyprint dist/manuale_it.html dist/Manuale_IT.pdf
+
+          # English complete manual
+          {
+            cat docs/en/installation.md
+            printf '\n\n<div class="page-break"></div>\n\n'
+            cat docs/en/user-guide.md
+          } > dist/manual_en.md
+
+          pandoc dist/manual_en.md \
+            --from=gfm --to=html5 --standalone --embed-resources \
+            --toc --toc-depth=2 \
+            --metadata title="DriveSyncKDE — Complete Manual (${TAG})" \
+            --css=.github/pdf-style.css \
+            -o dist/manual_en.html
+          weasyprint dist/manual_en.html dist/Manual_EN.pdf
+
+          # Clean source archive (for full KDE Plasma 6 build via ./install.sh)
+          STAGE="dist/drive-sync-kde-${TAG}"
+          mkdir -p "$STAGE"
+          cp -a README.md README.it.md LICENSE credentials.example.json install.sh uninstall.sh docs daemon ui dolphin-plugin systemd scripts "$STAGE/"
+          rm -rf "$STAGE/daemon/target"
+          tar -czf "dist/drive-sync-kde-${TAG}.tar.gz" -C dist "drive-sync-kde-${TAG}"
+
+          ls -lh dist/drive-syncd-linux-x86_64 dist/*.pdf dist/*.tar.gz
+
+      - name: Create or Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: DriveSyncKDE ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## DriveSyncKDE — ${{ steps.meta.outputs.tag }}
+
+            > **Compatibility:** Currently fully compatible **only with Linux + KDE Plasma 6 & Dolphin**.
+
+            ### Downloads / Download
+            - **`drive-sync-kde-${{ steps.meta.outputs.tag }}.tar.gz`** — Full source suite (extract on KDE Plasma 6 and run `./install.sh` to build daemon + Qt6 tray UI + Dolphin overlay plugin)
+            - **`drive-syncd-linux-x86_64`** — Prebuilt optimized Rust daemon binary (Linux x86_64)
+            - **`Manuale_IT.pdf`** — Manuale completo in Italiano (Installazione + Guida all'uso)
+            - **`Manual_EN.pdf`** — Complete English Manual (Installation + User Guide)
+          files: |
+            dist/drive-sync-kde-${{ steps.meta.outputs.tag }}.tar.gz
+            dist/drive-syncd-linux-x86_64
+            dist/Manuale_IT.pdf
+            dist/Manual_EN.pdf

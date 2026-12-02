@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DriveSyncKDE
+Comment=Google Drive Sync Tray & Status UI
+Exec=%h/.local/bin/drive-sync-ui
+Icon=folder-cloud
+Terminal=false
+Categories=Network;FileTransfer;
+X-KDE-autostart-after=panel
