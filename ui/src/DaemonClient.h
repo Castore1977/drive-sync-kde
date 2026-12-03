@@ -26,6 +26,15 @@ struct QueueItem {
     QString error;
 };
 
+struct ActivityItem {
+    qint64 timestamp = 0;
+    QString relPath;
+    QString direction;
+    QString outcome;
+    quint64 bytesTotal = 0;
+    QString detail;
+};
+
 struct RemoteFolderItem {
     QString driveId;
     QString name;
@@ -39,6 +48,7 @@ public:
 
     DaemonStatus getStatus();
     QVector<QueueItem> getPendingQueue();
+    QVector<ActivityItem> getRecentActivity(qint64 sinceUnixSecs, quint32 limit);
     QVector<RemoteFolderItem> getRemoteFolderChildren(const QString& driveId);
     bool setFolderSelected(const QString& driveId, bool selected);
     bool setPowerOverride(const QString& mode);
