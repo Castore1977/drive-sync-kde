@@ -278,6 +278,17 @@ impl SyncEngine {
                 .clone()
                 .unwrap_or_else(|| format!("https://drive.google.com/open?id={}", child.id));
 
+            let is_changed_link = {
+                let db = self.db.lock().await;
+                !dest_path.exists()
+                    || db
+                        .get_node(&child.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|n| n.remote_modified_time)
+                        != child.modified_time
+            };
+
             self.suppress_path(&dest_path).await;
             write_desktop_link(&dest_path, &child.name, &url, &child.mime_type, &child.id)?;
             {
@@ -297,6 +308,9 @@ impl SyncEngine {
                     selected: true,
                     sync_state: "synced".to_string(),
                 })?;
+                if is_changed_link {
+                    let _ = db.record_activity(&rel_path, "down", "ok", 0, "Link Google Docs");
+                }
             }
             let _ = self.events_tx.send(DaemonEvent::PathBadgeChanged(
                 dest_path.to_string_lossy().to_string(),
@@ -358,9 +372,21 @@ impl SyncEngine {
                             "{} (conflict {ts})",
                             dest_path.file_name().unwrap_or_default().to_string_lossy()
                         ));
+                        let conflict_name = conflict_path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
                         warn!("Conflitto rilevato su {}, salvo copia locale in {}", rel_path, conflict_path.display());
                         self.suppress_path(&conflict_path).await;
                         let _ = tokio::fs::rename(&dest_path, &conflict_path).await;
+                        let _ = db.record_activity(
+                            &rel_path,
+                            "conflict",
+                            "warning",
+                            child.size_bytes(),
+                            &format!("Copia locale salvata: {conflict_name}"),
+                        );
                     }
                 }
             }
@@ -379,11 +405,15 @@ impl SyncEngine {
             Ok(()) => {
                 let new_md5 = compute_file_md5(&dest_path).ok();
                 let mtime = file_mtime_secs(&dest_path);
+                let final_size = std::fs::metadata(&dest_path)
+                    .map(|m| m.len() as i64)
+                    .unwrap_or_else(|_| child.size_bytes());
                 let db = self.db.lock().await;
                 db.mark_synced(&child.id, new_md5.as_deref())?;
                 if let Some(m) = mtime {
                     let _ = db.set_local_mtime(&child.id, m);
                 }
+                let _ = db.record_activity(&rel_path, "down", "ok", final_size, "");
                 let _ = self.events_tx.send(DaemonEvent::PathBadgeChanged(
                     dest_path.to_string_lossy().to_string(),
                     "synced".to_string(),
@@ -393,6 +423,13 @@ impl SyncEngine {
                 error!("Errore download {rel_path}: {e}");
                 let db = self.db.lock().await;
                 db.mark_error(&child.id, &e.to_string())?;
+                let _ = db.record_activity(
+                    &rel_path,
+                    "down",
+                    "error",
+                    child.size_bytes(),
+                    &e.to_string(),
+                );
                 let _ = self.events_tx.send(DaemonEvent::PathBadgeChanged(
                     dest_path.to_string_lossy().to_string(),
                     "error".to_string(),
@@ -494,6 +531,14 @@ impl SyncEngine {
                                 let _ = tokio::fs::remove_file(&full).await;
                             }
                             info!("Rimosso in locale (cancellato su Drive): {}", node.local_rel_path);
+                            let db = self.db.lock().await;
+                            let _ = db.record_activity(
+                                &node.local_rel_path,
+                                "delete_local",
+                                "ok",
+                                node.size_bytes,
+                                "Cancellato su Drive",
+                            );
                         }
                         let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
                     }
@@ -776,6 +821,13 @@ impl SyncEngine {
                 } else {
                     db.delete_node(&node.drive_id)?;
                 }
+                let _ = db.record_activity(
+                    &rel,
+                    "delete_remote",
+                    "ok",
+                    node.size_bytes,
+                    "Spostato nel Cestino Drive",
+                );
                 let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
             }
             return Ok(());
@@ -814,7 +866,7 @@ impl SyncEngine {
                 db.upsert_node(&NodeRecord {
                     drive_id: created.id,
                     parent_drive_id: Some(parent_drive_id),
-                    local_rel_path: rel,
+                    local_rel_path: rel.clone(),
                     name,
                     mime_type: created.mime_type,
                     is_dir: true,
@@ -826,6 +878,7 @@ impl SyncEngine {
                     selected: true,
                     sync_state: "synced".to_string(),
                 })?;
+                let _ = db.record_activity(&rel, "up", "ok", 0, "Cartella creata");
                 let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
             }
             return Ok(());
@@ -861,7 +914,10 @@ impl SyncEngine {
         ));
         let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
 
-        let uploaded = self
+        let local_size = std::fs::metadata(full_path)
+            .map(|m| m.len() as i64)
+            .unwrap_or(0);
+        let uploaded = match self
             .drive
             .upload_file(
                 full_path,
@@ -869,16 +925,32 @@ impl SyncEngine {
                 &parent_drive_id,
                 existing.as_ref().map(|n| n.drive_id.as_str()),
             )
-            .await?;
+            .await
+        {
+            Ok(u) => u,
+            Err(e) => {
+                let db = self.db.lock().await;
+                if let Some(ref node) = existing {
+                    let _ = db.mark_error(&node.drive_id, &e.to_string());
+                }
+                let _ = db.record_activity(&rel, "up", "error", local_size, &e.to_string());
+                let _ = self.events_tx.send(DaemonEvent::PathBadgeChanged(
+                    full_path.to_string_lossy().to_string(),
+                    "error".to_string(),
+                ));
+                let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
+                return Err(e);
+            }
+        };
 
-        let uploaded_size = uploaded.size_bytes();
+        let uploaded_size = uploaded.size_bytes().max(local_size);
         let mtime = file_mtime_secs(full_path);
         {
             let db = self.db.lock().await;
             db.upsert_node(&NodeRecord {
                 drive_id: uploaded.id.clone(),
                 parent_drive_id: Some(parent_drive_id),
-                local_rel_path: rel,
+                local_rel_path: rel.clone(),
                 name,
                 mime_type: uploaded.mime_type,
                 is_dir: false,
@@ -893,6 +965,7 @@ impl SyncEngine {
             if let Some(m) = mtime {
                 let _ = db.set_local_mtime(&uploaded.id, m);
             }
+            let _ = db.record_activity(&rel, "up", "ok", uploaded_size, "");
         }
         let _ = self.events_tx.send(DaemonEvent::PathBadgeChanged(
             full_path.to_string_lossy().to_string(),
@@ -1161,6 +1234,6 @@ mod tests {
         assert!(is_ignored_local_path(Path::new("Doc/file.gdsheet")));
         assert!(is_ignored_local_path(Path::new("Doc/file.drivesync.tmp")));
         assert!(!is_ignored_local_path(Path::new("Proj/src/main.rs")));
-        assert!(!is_ignored_local_path(Path::new("Documenti/Progetti/2026/elenco.xlsx")));
+        assert!(!is_ignored_local_path(Path::new("Documenti/Alimenti/2026/elenco.xlsx")));
     }
 }

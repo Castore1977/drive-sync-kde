@@ -82,6 +82,29 @@ impl DriveSyncDbus {
         items
     }
 
+    /// Restituisce cronologia sincronizzazioni recenti: (timestamp_unix, rel_path, direction, outcome, size_bytes, detail)
+    async fn get_recent_activity(
+        &self,
+        since_unix_secs: i64,
+        limit: u32,
+    ) -> Vec<(i64, String, String, String, u64, String)> {
+        let db = self.engine.db.lock().await;
+        db.list_recent_activity(since_unix_secs, limit)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.timestamp,
+                    r.rel_path,
+                    r.direction,
+                    r.outcome,
+                    r.size_bytes,
+                    r.detail,
+                )
+            })
+            .collect()
+    }
+
     /// Restituisce sottocartelle remote di drive_id ("root" per la root): (drive_id, name, selected)
     async fn get_remote_folder_children(&self, drive_id: String) -> Vec<(String, String, bool)> {
         let target = if drive_id.is_empty() {

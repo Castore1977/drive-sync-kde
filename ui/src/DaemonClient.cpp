@@ -68,6 +68,31 @@ QVector<QueueItem> DaemonClient::getPendingQueue()
     return out;
 }
 
+QVector<ActivityItem> DaemonClient::getRecentActivity(qint64 sinceUnixSecs, quint32 limit)
+{
+    QVector<ActivityItem> out;
+    if (!m_iface.isValid()) return out;
+
+    QDBusMessage reply = m_iface.call(
+        "GetRecentActivity",
+        QVariant::fromValue<qint64>(sinceUnixSecs),
+        QVariant::fromValue<quint32>(limit));
+    if (reply.type() == QDBusMessage::ErrorMessage || reply.arguments().isEmpty()) return out;
+
+    const QDBusArgument arg = reply.arguments().at(0).value<QDBusArgument>();
+    arg.beginArray();
+    while (!arg.atEnd()) {
+        ActivityItem item;
+        arg.beginStructure();
+        arg >> item.timestamp >> item.relPath >> item.direction
+            >> item.outcome >> item.bytesTotal >> item.detail;
+        arg.endStructure();
+        out.push_back(item);
+    }
+    arg.endArray();
+    return out;
+}
+
 QVector<RemoteFolderItem> DaemonClient::getRemoteFolderChildren(const QString& driveId)
 {
     QVector<RemoteFolderItem> out;

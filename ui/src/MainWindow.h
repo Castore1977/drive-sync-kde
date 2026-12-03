@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DaemonClient.h"
+#include <QComboBox>
 #include <QLabel>
 #include <QMainWindow>
 #include <QPushButton>
@@ -16,6 +17,8 @@ public:
 
 private slots:
     void refreshAll();
+    void refreshActivity();
+    void onActivityDoubleClicked(int row, int column);
     void onTrayActivated(QSystemTrayIcon::ActivationReason reason);
     void openSyncFolder();
     void chooseSyncFolder();
@@ -37,7 +40,12 @@ private:
     QPushButton* m_reauthBtn = nullptr;
     QLabel* m_syncRootLabel = nullptr;
     QLabel* m_powerInfoLabel = nullptr;
+    QLabel* m_queueEmptyLabel = nullptr;
     QTableWidget* m_queueTable = nullptr;
+    QComboBox* m_timeFilterCombo = nullptr;
+    QComboBox* m_dirFilterCombo = nullptr;
+    QLabel* m_activitySummaryLabel = nullptr;
+    QTableWidget* m_activityTable = nullptr;
     QTreeWidget* m_folderTree = nullptr;
 
     QRadioButton* m_radioAuto = nullptr;

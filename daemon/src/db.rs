@@ -35,6 +35,16 @@ pub struct PendingQueueRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct SyncActivityRow {
+    pub timestamp: i64,
+    pub rel_path: String,
+    pub direction: String,
+    pub outcome: String,
+    pub size_bytes: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct NodeRecord {
     pub drive_id: String,
     pub parent_drive_id: Option<String>,
@@ -108,6 +118,18 @@ impl StateDb {
                 status TEXT NOT NULL DEFAULT 'queued',
                 FOREIGN KEY (node_drive_id) REFERENCES nodes(drive_id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS sync_activity (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                rel_path TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                detail TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sync_activity_ts ON sync_activity(timestamp DESC);
             ",
         )?;
         Ok(Self { conn })
@@ -511,6 +533,83 @@ impl StateDb {
             Ok("synced".to_string())
         }
     }
+
+    /// Registra un evento di sincronizzazione completato (upload, download, eliminazione, conflitto, errore)
+    /// e mantiene la cronologia entro un massimo di 1000 righe.
+    pub fn record_activity(
+        &self,
+        rel_path: &str,
+        direction: &str,
+        outcome: &str,
+        size_bytes: i64,
+        detail: &str,
+    ) -> Result<()> {
+        let ts = chrono::Utc::now().timestamp();
+        self.record_activity_at(ts, rel_path, direction, outcome, size_bytes, detail)
+    }
+
+    pub fn record_activity_at(
+        &self,
+        timestamp: i64,
+        rel_path: &str,
+        direction: &str,
+        outcome: &str,
+        size_bytes: i64,
+        detail: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO sync_activity (timestamp, rel_path, direction, outcome, size_bytes, detail)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ",
+            params![timestamp, rel_path, direction, outcome, size_bytes.max(0), detail],
+        )?;
+        // Mantieni al massimo gli ultimi 1000 eventi per evitare crescita illimitata del DB
+        self.conn.execute(
+            "
+            DELETE FROM sync_activity
+            WHERE id NOT IN (
+                SELECT id FROM sync_activity ORDER BY timestamp DESC, id DESC LIMIT 1000
+            )
+            ",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Restituisce gli eventi di sincronizzazione più recenti (opzionalmente filtrati per timestamp >= since_unix_secs).
+    pub fn list_recent_activity(
+        &self,
+        since_unix_secs: i64,
+        limit: u32,
+    ) -> Result<Vec<SyncActivityRow>> {
+        let eff_limit = limit.clamp(1, 1000) as i64;
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT timestamp, rel_path, direction, outcome, size_bytes, detail
+            FROM sync_activity
+            WHERE timestamp >= ?1
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?2
+            ",
+        )?;
+        let rows = stmt.query_map(params![since_unix_secs, eff_limit], |row| {
+            let size: i64 = row.get(4)?;
+            Ok(SyncActivityRow {
+                timestamp: row.get(0)?,
+                rel_path: row.get(1)?,
+                direction: row.get(2)?,
+                outcome: row.get(3)?,
+                size_bytes: size.max(0) as u64,
+                detail: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -554,6 +653,20 @@ mod tests {
         assert_eq!(info.local_mtime, Some(1796072400));
         assert!(info.remote_modified_ts.is_some());
         assert_eq!(db.get_badge_for_rel_path("Docs/a.pdf").unwrap(), "synced");
+
+        db.record_activity_at(1000, "Docs/old.pdf", "down", "ok", 512, "")
+            .unwrap();
+        db.record_activity_at(2000, "Docs/new.pdf", "up", "ok", 2048, "")
+            .unwrap();
+        let all = db.list_recent_activity(0, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].rel_path, "Docs/new.pdf");
+        assert_eq!(all[0].direction, "up");
+        assert_eq!(all[1].rel_path, "Docs/old.pdf");
+
+        let filtered = db.list_recent_activity(1500, 10).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].rel_path, "Docs/new.pdf");
 
         let _ = std::fs::remove_file(&tmp);
     }

@@ -1,8 +1,11 @@
 #include "MainWindow.h"
 #include <QAction>
 #include <QApplication>
+#include <QDateTime>
 #include <QDesktopServices>
+#include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -18,12 +21,48 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+namespace {
+QString formatBytes(quint64 bytes)
+{
+    if (bytes == 0) return "-";
+    static const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    double val = static_cast<double>(bytes);
+    int u = 0;
+    while (val >= 1024.0 && u < 4) {
+        val /= 1024.0;
+        ++u;
+    }
+    return (u == 0) ? QString("%1 B").arg(bytes) : QString("%1 %2").arg(val, 0, 'f', 1).arg(units[u]);
+}
+
+QString formatDirection(const QString& dir)
+{
+    if (dir == "up") return "↑ Upload";
+    if (dir == "down") return "↓ Download";
+    if (dir == "delete_remote") return "🗑 Cestino Drive";
+    if (dir == "delete_local") return "🗑 Rimosso locale";
+    if (dir == "conflict") return "⚠ Conflitto";
+    if (dir == "sync") return "↻ Sync";
+    return dir;
+}
+
+QString formatTimestamp(qint64 unixSecs)
+{
+    if (unixSecs <= 0) return "-";
+    QDateTime dt = QDateTime::fromSecsSinceEpoch(unixSecs).toLocalTime();
+    if (dt.date() == QDate::currentDate()) {
+        return dt.toString("HH:mm:ss");
+    }
+    return dt.toString("dd/MM HH:mm");
+}
+} // namespace
+
 MainWindow::MainWindow(DaemonClient* client, QWidget* parent)
     : QMainWindow(parent)
     , m_client(client)
 {
     setWindowTitle("DriveSyncKDE — Stato Sincronizzazione");
-    resize(780, 520);
+    resize(900, 600);
 
     auto* tabs = new QTabWidget(this);
     setCentralWidget(tabs);
@@ -54,13 +93,74 @@ MainWindow::MainWindow(DaemonClient* client, QWidget* parent)
     headerBox->addWidget(refreshBtn);
     queueLayout->addLayout(headerBox);
 
-    m_queueTable = new QTableWidget(0, 5, this);
+    // Sezione Coda in corso (compatta quando vuota)
+    auto* queueGroup = new QGroupBox("Coda in corso", this);
+    auto* queueGroupLayout = new QVBoxLayout(queueGroup);
+    m_queueEmptyLabel = new QLabel("✓ Nessun file in coda — tutto aggiornato", queueGroup);
+    m_queueEmptyLabel->setStyleSheet("color: #27ae60; padding: 2px 4px;");
+    queueGroupLayout->addWidget(m_queueEmptyLabel);
+
+    m_queueTable = new QTableWidget(0, 5, queueGroup);
     m_queueTable->setHorizontalHeaderLabels({"File", "Direzione", "Stato", "Dimensione", "Errore"});
     m_queueTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_queueTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_queueTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    queueLayout->addWidget(m_queueTable);
-    tabs->addTab(queueTab, "Coda File");
+    m_queueTable->setMaximumHeight(180);
+    m_queueTable->setVisible(false);
+    queueGroupLayout->addWidget(m_queueTable);
+    queueLayout->addWidget(queueGroup);
+
+    // Sezione Cronologia Sincronizzazioni Recenti
+    auto* activityGroup = new QGroupBox("File sincronizzati di recente (verifica)", this);
+    auto* activityLayout = new QVBoxLayout(activityGroup);
+
+    auto* filterBar = new QHBoxLayout();
+    filterBar->addWidget(new QLabel("Periodo:", activityGroup));
+    m_timeFilterCombo = new QComboBox(activityGroup);
+    m_timeFilterCombo->addItem("Ultime 2 ore", 7200);
+    m_timeFilterCombo->addItem("Ultime 24 ore", 86400);
+    m_timeFilterCombo->addItem("Ultimi 7 giorni", 604800);
+    m_timeFilterCombo->addItem("Tutti i recenti (max 500)", 0);
+    filterBar->addWidget(m_timeFilterCombo);
+
+    filterBar->addSpacing(12);
+    filterBar->addWidget(new QLabel("Filtro:", activityGroup));
+    m_dirFilterCombo = new QComboBox(activityGroup);
+    m_dirFilterCombo->addItem("Tutte le azioni", "all");
+    m_dirFilterCombo->addItem("↑ Solo Upload", "up");
+    m_dirFilterCombo->addItem("↓ Solo Download", "down");
+    m_dirFilterCombo->addItem("🗑 Eliminazioni & Conflitti", "special");
+    m_dirFilterCombo->addItem("⚠ Solo Errori", "error");
+    filterBar->addWidget(m_dirFilterCombo);
+
+    filterBar->addStretch();
+    m_activitySummaryLabel = new QLabel("", activityGroup);
+    m_activitySummaryLabel->setStyleSheet("color: #666;");
+    filterBar->addWidget(m_activitySummaryLabel);
+    activityLayout->addLayout(filterBar);
+
+    connect(m_timeFilterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MainWindow::refreshActivity);
+    connect(m_dirFilterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MainWindow::refreshActivity);
+
+    m_activityTable = new QTableWidget(0, 6, activityGroup);
+    m_activityTable->setHorizontalHeaderLabels({"Ora", "Azione", "File", "Dimensione", "Esito", "Dettaglio"});
+    m_activityTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_activityTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_activityTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    m_activityTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    m_activityTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    m_activityTable->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Interactive);
+    m_activityTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_activityTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_activityTable->setAlternatingRowColors(true);
+    connect(m_activityTable, &QTableWidget::cellDoubleClicked,
+            this, &MainWindow::onActivityDoubleClicked);
+    activityLayout->addWidget(m_activityTable);
+
+    queueLayout->addWidget(activityGroup, 1);
+    tabs->addTab(queueTab, "Attività & Coda");
 
     // Tab 2: Cartelle (Selective Sync)
     auto* folderTab = new QWidget(this);
@@ -239,15 +339,111 @@ void MainWindow::refreshAll()
     updateTrayIcon(st);
 
     auto items = m_client->getPendingQueue();
+    m_queueEmptyLabel->setVisible(items.isEmpty());
+    m_queueTable->setVisible(!items.isEmpty());
     m_queueTable->setRowCount(items.size());
     for (int i = 0; i < items.size(); ++i) {
         const auto& it = items[i];
         m_queueTable->setItem(i, 0, new QTableWidgetItem(it.relPath));
-        m_queueTable->setItem(i, 1, new QTableWidgetItem(it.direction));
+        m_queueTable->setItem(i, 1, new QTableWidgetItem(formatDirection(it.direction)));
         m_queueTable->setItem(i, 2, new QTableWidgetItem(it.status));
-        m_queueTable->setItem(i, 3, new QTableWidgetItem(QString::number(it.bytesTotal)));
+        m_queueTable->setItem(i, 3, new QTableWidgetItem(formatBytes(it.bytesTotal)));
         m_queueTable->setItem(i, 4, new QTableWidgetItem(it.error));
     }
+
+    refreshActivity();
+}
+
+void MainWindow::refreshActivity()
+{
+    if (!m_activityTable || !m_timeFilterCombo || !m_dirFilterCombo) return;
+
+    const qint64 windowSecs = m_timeFilterCombo->currentData().toLongLong();
+    const qint64 sinceTs = (windowSecs > 0)
+        ? (QDateTime::currentSecsSinceEpoch() - windowSecs)
+        : 0;
+    const QString dirFilter = m_dirFilterCombo->currentData().toString();
+
+    const auto allItems = m_client->getRecentActivity(sinceTs, 500);
+    QVector<ActivityItem> filtered;
+    filtered.reserve(allItems.size());
+
+    int upCount = 0;
+    int downCount = 0;
+    int errCount = 0;
+    for (const auto& it : allItems) {
+        if (it.direction == "up") ++upCount;
+        else if (it.direction == "down") ++downCount;
+        if (it.outcome == "error") ++errCount;
+
+        bool keep = true;
+        if (dirFilter == "up") keep = (it.direction == "up");
+        else if (dirFilter == "down") keep = (it.direction == "down");
+        else if (dirFilter == "special") {
+            keep = (it.direction == "delete_remote" || it.direction == "delete_local" || it.direction == "conflict");
+        } else if (dirFilter == "error") {
+            keep = (it.outcome == "error");
+        }
+        if (keep) filtered.push_back(it);
+    }
+
+    m_activityTable->setRowCount(filtered.size());
+    for (int i = 0; i < filtered.size(); ++i) {
+        const auto& it = filtered[i];
+
+        auto* timeItem = new QTableWidgetItem(formatTimestamp(it.timestamp));
+        timeItem->setToolTip(QDateTime::fromSecsSinceEpoch(it.timestamp).toLocalTime().toString("yyyy-MM-dd HH:mm:ss"));
+
+        auto* dirItem = new QTableWidgetItem(formatDirection(it.direction));
+        if (it.direction == "up") dirItem->setForeground(QColor("#2980b9"));
+        else if (it.direction == "down") dirItem->setForeground(QColor("#27ae60"));
+        else if (it.direction == "conflict") dirItem->setForeground(QColor("#d35400"));
+        else if (it.direction.startsWith("delete")) dirItem->setForeground(QColor("#8e44ad"));
+
+        auto* pathItem = new QTableWidgetItem(it.relPath);
+        pathItem->setToolTip(it.relPath);
+
+        auto* sizeItem = new QTableWidgetItem(formatBytes(it.bytesTotal));
+        sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+        QString outcomeLabel = "✓ OK";
+        QColor outcomeColor("#27ae60");
+        if (it.outcome == "error") {
+            outcomeLabel = "✗ Errore";
+            outcomeColor = QColor("#e74c3c");
+        } else if (it.outcome == "warning") {
+            outcomeLabel = "⚠ Avviso";
+            outcomeColor = QColor("#d35400");
+        }
+        auto* outcomeItem = new QTableWidgetItem(outcomeLabel);
+        outcomeItem->setForeground(outcomeColor);
+
+        auto* detailItem = new QTableWidgetItem(it.detail);
+        detailItem->setToolTip(it.detail);
+
+        m_activityTable->setItem(i, 0, timeItem);
+        m_activityTable->setItem(i, 1, dirItem);
+        m_activityTable->setItem(i, 2, pathItem);
+        m_activityTable->setItem(i, 3, sizeItem);
+        m_activityTable->setItem(i, 4, outcomeItem);
+        m_activityTable->setItem(i, 5, detailItem);
+    }
+
+    QString summary = QString("%1 mostrati (↑ %2  ↓ %3").arg(filtered.size()).arg(upCount).arg(downCount);
+    if (errCount > 0) summary += QString("  ⚠ %1 errori").arg(errCount);
+    summary += ")";
+    m_activitySummaryLabel->setText(summary);
+}
+
+void MainWindow::onActivityDoubleClicked(int row, int /*column*/)
+{
+    if (m_syncRoot.isEmpty() || !m_activityTable) return;
+    auto* item = m_activityTable->item(row, 2);
+    if (!item) return;
+    QString fullPath = QDir(m_syncRoot).filePath(item->text());
+    QFileInfo fi(fullPath);
+    QString targetDir = fi.exists() ? (fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath()) : m_syncRoot;
+    QDesktopServices::openUrl(QUrl::fromLocalFile(targetDir));
 }
 
 void MainWindow::updateTrayIcon(const DaemonStatus& st)
