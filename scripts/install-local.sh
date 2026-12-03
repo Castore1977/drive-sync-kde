@@ -45,7 +45,7 @@ pkill -x drive-sync-ui || true
 nohup "$HOME/.local/bin/drive-sync-ui" >/dev/null 2>&1 &
 
 pkill -x dolphin || true
-nohup dolphin >/dev/null 2>nohup dolphin "$HOME/DriveSyncTest" >/dev/null 2>&1 &1 nohup dolphin "$HOME/DriveSyncTest" >/dev/null 2>&1 &
+nohup dolphin >/dev/null 2>&1 &
 
 echo ""
 echo "Tutto installato e riavviato con successo!"
