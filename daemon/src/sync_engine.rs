@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
 use tracing::{error, info, warn};
 
 const MAX_CONCURRENT_TRANSFERS: usize = 4;
@@ -37,6 +37,7 @@ pub struct SyncEngine {
     pending_remote_count: AtomicUsize,
     pending_remote_items: Arc<std::sync::Mutex<Vec<(String, u64)>>>,
     root_drive_id_cache: Arc<Mutex<Option<String>>>,
+    sync_wake: Arc<Notify>,
 }
 
 fn join_rel(rel_dir: &str, name: &str) -> String {
@@ -67,7 +68,12 @@ impl SyncEngine {
             pending_remote_count: AtomicUsize::new(0),
             pending_remote_items: Arc::new(std::sync::Mutex::new(Vec::new())),
             root_drive_id_cache: Arc::new(Mutex::new(None)),
+            sync_wake: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn wake_sync(&self) {
+        self.sync_wake.notify_one();
     }
 
     pub fn pending_local_count(&self) -> u32 {
@@ -434,6 +440,11 @@ impl SyncEngine {
                     dest_path.to_string_lossy().to_string(),
                     "error".to_string(),
                 ));
+                if self.drive.needs_auth() {
+                    let _ = self
+                        .events_tx
+                        .send(DaemonEvent::GlobalStateChanged("needs_auth".to_string()));
+                }
             }
         }
         let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
@@ -684,7 +695,7 @@ impl SyncEngine {
                         self.update_pending_snapshot(&pending_fs, &reconcile_queue);
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(600)), if !pending_fs.is_empty() && power_rx.borrow().should_sync() => {
+                _ = tokio::time::sleep(Duration::from_millis(600)), if !pending_fs.is_empty() && power_rx.borrow().should_sync() && !self.drive.needs_auth() => {
                     let mut batch: Vec<PathBuf> = pending_fs.drain().collect();
                     batch.sort_by_key(|p| p.components().count());
                     let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
@@ -718,7 +729,7 @@ impl SyncEngine {
                     self.update_pending_snapshot(&pending_fs, &reconcile_queue);
                     let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
                 }
-                _ = tokio::time::sleep(Duration::from_millis(5)), if pending_fs.is_empty() && !reconcile_queue.is_empty() && power_rx.borrow().should_sync() => {
+                _ = tokio::time::sleep(Duration::from_millis(5)), if pending_fs.is_empty() && !reconcile_queue.is_empty() && power_rx.borrow().should_sync() && !self.drive.needs_auth() => {
                     // Estrai fino a MAX_CONCURRENT_TRANSFERS file in parallelo, oppure 1 cartella sequenziale
                     let mut chunk: Vec<PathBuf> = Vec::with_capacity(MAX_CONCURRENT_TRANSFERS);
                     while chunk.len() < MAX_CONCURRENT_TRANSFERS {
@@ -766,15 +777,49 @@ impl SyncEngine {
                         let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
                     }
                 }
+                _ = self.sync_wake.notified() => {
+                    if power_rx.borrow().should_sync() && !self.drive.needs_auth() {
+                        if let Err(e) = self.poll_remote_changes().await {
+                            warn!("Errore poll_remote_changes dopo riattivazione: {e}");
+                            if self.drive.needs_auth() {
+                                let _ = self.events_tx.send(DaemonEvent::GlobalStateChanged("needs_auth".to_string()));
+                            }
+                        }
+                        if !self.drive.needs_auth() {
+                            match self.scan_local_changes().await {
+                                Ok(paths) => {
+                                    let mut added = 0usize;
+                                    for p in paths {
+                                        if reconcile_set.insert(p.clone()) {
+                                            reconcile_queue.push_back(p);
+                                            added += 1;
+                                        }
+                                    }
+                                    if added > 0 {
+                                        info!("Riconciliazione immediata dopo riattivazione: {} elementi accodati ({} totali in coda)", added, reconcile_queue.len());
+                                        self.update_pending_snapshot(&pending_fs, &reconcile_queue);
+                                        let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("Errore scan_local_changes dopo riattivazione: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
                 _ = poll_interval.tick() => {
-                    if power_rx.borrow().should_sync() {
+                    if power_rx.borrow().should_sync() && !self.drive.needs_auth() {
                         if let Err(e) = self.poll_remote_changes().await {
                             warn!("Errore poll_remote_changes: {e}");
+                            if self.drive.needs_auth() {
+                                let _ = self.events_tx.send(DaemonEvent::GlobalStateChanged("needs_auth".to_string()));
+                            }
                         }
                     }
                 }
                 _ = reconcile_interval.tick() => {
-                    if power_rx.borrow().should_sync() {
+                    if power_rx.borrow().should_sync() && !self.drive.needs_auth() {
                         match self.scan_local_changes().await {
                             Ok(paths) => {
                                 let mut added = 0usize;
@@ -938,6 +983,11 @@ impl SyncEngine {
                     full_path.to_string_lossy().to_string(),
                     "error".to_string(),
                 ));
+                if self.drive.needs_auth() {
+                    let _ = self
+                        .events_tx
+                        .send(DaemonEvent::GlobalStateChanged("needs_auth".to_string()));
+                }
                 let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
                 return Err(e);
             }

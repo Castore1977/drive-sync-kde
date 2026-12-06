@@ -78,7 +78,7 @@ MainWindow::MainWindow(DaemonClient* client, QWidget* parent)
     m_reauthBtn = new QPushButton("Accedi con Google", this);
     m_reauthBtn->setStyleSheet("background-color: #d35400; color: white; font-weight: bold; padding: 5px 10px;");
     m_reauthBtn->setVisible(false);
-    connect(m_reauthBtn, &QPushButton::clicked, [this]() { m_client->triggerAuth(); });
+    connect(m_reauthBtn, &QPushButton::clicked, this, &MainWindow::startGoogleAuth);
 
     auto* openBtn = new QPushButton("Apri cartella", this);
     auto* refreshBtn = new QPushButton("Aggiorna", this);
@@ -232,7 +232,7 @@ void MainWindow::setupTray()
     m_trayStatusAction->setEnabled(false);
 
     m_trayReauthAction = menu->addAction("Riautentica Google (Browser)...");
-    connect(m_trayReauthAction, &QAction::triggered, [this]() { m_client->triggerAuth(); });
+    connect(m_trayReauthAction, &QAction::triggered, this, &MainWindow::startGoogleAuth);
     menu->addSeparator();
 
     auto* showAct = menu->addAction("Mostra Coda e Impostazioni");
@@ -257,7 +257,7 @@ void MainWindow::setupTray()
 
     m_tray->setContextMenu(menu);
     connect(m_tray, &QSystemTrayIcon::activated, this, &MainWindow::onTrayActivated);
-    connect(m_tray, &QSystemTrayIcon::messageClicked, [this]() { m_client->triggerAuth(); });
+    connect(m_tray, &QSystemTrayIcon::messageClicked, this, &MainWindow::startGoogleAuth);
     m_tray->show();
 }
 
@@ -273,6 +273,33 @@ void MainWindow::openSyncFolder()
 {
     if (!m_syncRoot.isEmpty()) {
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_syncRoot));
+    }
+}
+
+void MainWindow::startGoogleAuth()
+{
+    const QString authUrl = m_client->startAuth();
+    if (authUrl.isEmpty()) {
+        QMessageBox::warning(
+            this,
+            "Autenticazione Google",
+            "Impossibile avviare il login Google: il demone drive-syncd non risponde.\n"
+            "Verifica il servizio con: systemctl --user status drive-syncd.service");
+        return;
+    }
+
+    if (m_reauthBtn) {
+        m_reauthBtn->setText("Completa nel browser (o riprova)");
+    }
+
+    if (!QDesktopServices::openUrl(QUrl(authUrl))) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Information);
+        box.setWindowTitle("Apri nel browser");
+        box.setText("Impossibile aprire automaticamente il browser.\nCopia e apri questo link:");
+        box.setInformativeText(authUrl);
+        box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        box.exec();
     }
 }
 
@@ -318,7 +345,11 @@ void MainWindow::refreshAll()
     m_statusLabel->setText(statusText);
     m_accountLabel->setText(st.email.isEmpty() ? "Nessun account" : st.email);
     if (m_reauthBtn) {
-        m_reauthBtn->setVisible(st.connected && st.state == "needs_auth");
+        const bool needsAuth = st.connected && st.state == "needs_auth";
+        m_reauthBtn->setVisible(needsAuth);
+        if (!needsAuth) {
+            m_reauthBtn->setText("Accedi con Google");
+        }
     }
     if (m_trayReauthAction) {
         m_trayReauthAction->setText(

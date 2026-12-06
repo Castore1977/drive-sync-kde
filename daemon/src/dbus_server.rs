@@ -3,13 +3,71 @@ use crate::sync_engine::{DaemonEvent, SyncEngine};
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::broadcast;
-use tracing::info;
+use tokio::sync::{broadcast, Mutex};
+use tracing::{error, info, warn};
 use zbus::{interface, object_server::SignalEmitter};
 
 pub struct DriveSyncDbus {
     engine: Arc<SyncEngine>,
     power: Arc<PowerMonitor>,
+    pending_auth: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+}
+
+impl DriveSyncDbus {
+    async fn start_auth_flow(&self, try_xdg_open: bool) -> String {
+        let email = {
+            let db = self.engine.db.lock().await;
+            db.get_account().ok().flatten().map(|a| a.email)
+        };
+        let hint = email.as_deref().filter(|s| !s.is_empty());
+
+        let (auth_url, pending, cfg) = match self.engine.drive.begin_reauth(hint).await {
+            Ok(v) => v,
+            Err(e) => {
+                error!("Impossibile avviare il flusso OAuth2: {e}");
+                return String::new();
+            }
+        };
+
+        // Annulla eventuale tentativo OAuth precedente ancora in attesa
+        {
+            let mut prev = self.pending_auth.lock().await;
+            if let Some(handle) = prev.take() {
+                handle.abort();
+            }
+        }
+
+        info!("Flusso OAuth2 avviato (URL pronto per il browser)");
+        if try_xdg_open {
+            if let Err(e) = std::process::Command::new("xdg-open").arg(&auth_url).spawn() {
+                warn!("Impossibile avviare xdg-open dal demone ({e})");
+            }
+        }
+
+        let engine = Arc::clone(&self.engine);
+        let pending_auth = Arc::clone(&self.pending_auth);
+        let handle = tokio::spawn(async move {
+            match engine.drive.finish_reauth(pending, cfg).await {
+                Ok(()) => {
+                    info!("Riautenticazione Google completata con successo!");
+                    let _ = engine
+                        .events_tx
+                        .send(DaemonEvent::GlobalStateChanged("active".to_string()));
+                    engine.wake_sync();
+                }
+                Err(e) => {
+                    error!("Riautenticazione fallita: {e}");
+                }
+            }
+            let mut prev = pending_auth.lock().await;
+            *prev = None;
+        });
+
+        let mut prev = self.pending_auth.lock().await;
+        *prev = Some(handle.abort_handle());
+
+        auth_url
+    }
 }
 
 #[interface(name = "org.drivesync.Daemon1")]
@@ -17,7 +75,7 @@ impl DriveSyncDbus {
     /// Restituisce: (state, detail, email, sync_root, power_mode, on_battery, power_profile, pending_count)
     async fn get_status(&self) -> (String, String, String, String, String, bool, String, u32) {
         let p = self.engine.power_rx.borrow().clone();
-        let needs_auth = self.engine.drive.needs_auth().await;
+        let needs_auth = self.engine.drive.needs_auth();
         let state = if needs_auth {
             "needs_auth".to_string()
         } else if !p.should_sync() {
@@ -172,26 +230,13 @@ impl DriveSyncDbus {
         db.set_local_root_path(&new_path).is_ok()
     }
 
+    /// Avvia un nuovo flusso OAuth2 locale e restituisce l'URL Google da aprire nel browser della UI.
+    async fn start_auth(&self) -> String {
+        self.start_auth_flow(false).await
+    }
+
     async fn trigger_auth(&self) -> bool {
-        let engine = Arc::clone(&self.engine);
-        let email = {
-            let db = engine.db.lock().await;
-            db.get_account().ok().flatten().map(|a| a.email)
-        };
-        tokio::spawn(async move {
-            let hint = email.as_deref().filter(|s| !s.is_empty());
-            match engine.drive.trigger_reauth(hint).await {
-                Ok(()) => {
-                    let _ = engine
-                        .events_tx
-                        .send(DaemonEvent::GlobalStateChanged("active".to_string()));
-                }
-                Err(e) => {
-                    tracing::error!("Riautenticazione fallita: {e}");
-                }
-            }
-        });
-        true
+        !self.start_auth_flow(true).await.is_empty()
     }
 
     /// Restituisce badge per Dolphin: "synced" | "syncing" | "pending" | "error" | "paused" | "none"
@@ -230,7 +275,11 @@ pub async fn start_dbus_server(
     power: Arc<PowerMonitor>,
     mut events_rx: broadcast::Receiver<DaemonEvent>,
 ) -> Result<zbus::Connection> {
-    let iface = DriveSyncDbus { engine, power };
+    let iface = DriveSyncDbus {
+        engine,
+        power,
+        pending_auth: Arc::new(Mutex::new(None)),
+    };
     let conn = zbus::connection::Builder::session()?
         .name("org.drivesync.Daemon1")?
         .serve_at("/org/drivesync/Daemon1", iface)?

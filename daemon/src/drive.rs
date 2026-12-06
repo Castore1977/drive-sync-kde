@@ -1,9 +1,10 @@
-use crate::auth::AuthManager;
+use crate::auth::{AuthManager, OAuthClientConfig, PendingOAuth};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -91,6 +92,7 @@ struct ChangesListResponse {
 pub struct DriveClient {
     http: Client,
     auth: Arc<Mutex<AuthManager>>,
+    needs_auth: Arc<AtomicBool>,
     interactive_auth: bool,
 }
 
@@ -106,31 +108,73 @@ fn build_http_client() -> Client {
 
 impl DriveClient {
     pub fn new(auth: Arc<Mutex<AuthManager>>) -> Self {
+        let needs_auth = auth
+            .try_lock()
+            .expect("AuthManager lock non conteso all'avvio")
+            .needs_auth_flag();
         Self {
             http: build_http_client(),
             auth,
+            needs_auth,
             interactive_auth: true,
         }
     }
 
     pub fn new_daemon(auth: Arc<Mutex<AuthManager>>) -> Self {
+        let needs_auth = auth
+            .try_lock()
+            .expect("AuthManager lock non conteso all'avvio")
+            .needs_auth_flag();
         Self {
             http: build_http_client(),
             auth,
+            needs_auth,
             interactive_auth: false,
         }
     }
 
-    pub async fn needs_auth(&self) -> bool {
-        let guard = self.auth.lock().await;
-        guard
-            .needs_auth_flag()
-            .load(std::sync::atomic::Ordering::Relaxed)
+    /// Lock-free: non acquisisce mai il mutex di AuthManager (evita deadlock durante OAuth)
+    pub fn needs_auth(&self) -> bool {
+        self.needs_auth.load(Ordering::Relaxed)
     }
 
-    pub async fn trigger_reauth(&self, login_hint: Option<&str>) -> Result<()> {
+    async fn handle_api_auth_error(&self, status: reqwest::StatusCode, body: &str) {
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            || (status == reqwest::StatusCode::FORBIDDEN
+                && (body.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+                    || body.contains("insufficientPermissions")))
+        {
+            let mut guard = self.auth.lock().await;
+            guard.invalidate_token();
+        }
+    }
+
+    pub async fn begin_reauth(
+        &self,
+        login_hint: Option<&str>,
+    ) -> Result<(String, PendingOAuth, OAuthClientConfig)> {
+        let guard = self.auth.lock().await;
+        let pending = guard.start_browser_auth(login_hint).await?;
+        let url = pending.auth_url.clone();
+        let cfg = guard.client_config();
+        Ok((url, pending, cfg))
+    }
+
+    pub async fn finish_reauth(
+        &self,
+        pending: PendingOAuth,
+        cfg: OAuthClientConfig,
+    ) -> Result<()> {
+        let new_tok = AuthManager::complete_pending_auth(
+            &cfg,
+            &self.http,
+            pending,
+            std::time::Duration::from_secs(300),
+        )
+        .await?;
         let mut guard = self.auth.lock().await;
-        guard.reauthorize(login_hint).await
+        guard.apply_token(new_tok)?;
+        Ok(())
     }
 
     async fn bearer(&self) -> Result<String> {
@@ -151,6 +195,7 @@ impl DriveClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Drive about.get fallito ({status}): {text}");
         }
         Ok(resp.json().await?)
@@ -168,6 +213,7 @@ impl DriveClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Drive changes.getStartPageToken fallito ({status}): {text}");
         }
         let parsed: StartPageTokenResponse = resp.json().await?;
@@ -199,6 +245,7 @@ impl DriveClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Drive files.get({file_id}) fallito ({status}): {text}");
         }
         Ok(resp.json().await?)
@@ -235,6 +282,7 @@ impl DriveClient {
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
+                self.handle_api_auth_error(status, &text).await;
                 bail!("Drive files.list fallito ({status}): {text}");
             }
 
@@ -266,6 +314,7 @@ impl DriveClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Download file {file_id} fallito ({status}): {text}");
         }
 
@@ -309,6 +358,7 @@ impl DriveClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Drive changes.list fallito ({status}): {text}");
         }
 
@@ -350,6 +400,7 @@ impl DriveClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Creazione cartella su Drive fallita ({status}): {text}");
         }
         Ok(resp.json().await?)
@@ -405,6 +456,7 @@ impl DriveClient {
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
+                self.handle_api_auth_error(status, &text).await;
                 bail!("Upload multipart fallito ({status}): {text}");
             }
             return Ok(resp.json().await?);
@@ -427,6 +479,7 @@ impl DriveClient {
         if !init_resp.status().is_success() {
             let status = init_resp.status();
             let text = init_resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Avvio upload resumable fallito ({status}): {text}");
         }
 
@@ -449,6 +502,7 @@ impl DriveClient {
         if !put_resp.status().is_success() {
             let status = put_resp.status();
             let text = put_resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Upload streaming file fallito ({status}): {text}");
         }
         Ok(put_resp.json().await?)
@@ -467,6 +521,7 @@ impl DriveClient {
         if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            self.handle_api_auth_error(status, &text).await;
             bail!("Trash file {file_id} fallito ({status}): {text}");
         }
         Ok(())

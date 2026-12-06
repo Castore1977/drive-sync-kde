@@ -135,6 +135,13 @@ bool DaemonClient::setLocalSyncRoot(const QString& newPath)
     return reply.isValid() && reply.value();
 }
 
+QString DaemonClient::startAuth()
+{
+    if (!m_iface.isValid()) return {};
+    QDBusReply<QString> reply = m_iface.call("StartAuth");
+    return reply.isValid() ? reply.value() : QString();
+}
+
 bool DaemonClient::triggerAuth()
 {
     if (!m_iface.isValid()) return false;

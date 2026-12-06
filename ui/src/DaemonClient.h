@@ -53,6 +53,7 @@ public:
     bool setFolderSelected(const QString& driveId, bool selected);
     bool setPowerOverride(const QString& mode);
     bool setLocalSyncRoot(const QString& newPath);
+    QString startAuth();
     bool triggerAuth();
 
 signals:

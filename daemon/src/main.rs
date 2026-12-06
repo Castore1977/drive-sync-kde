@@ -41,7 +41,7 @@ enum Commands {
         #[arg(long)]
         dest: Option<PathBuf>,
     },
-    /// Riallinea i file di una cartella già presente nel DB locale (es. "Documenti/Progetti/2026")
+    /// Riallinea i file di una cartella già presente nel DB locale (es. "Documenti/Alimenti/2026")
     SyncPath {
         #[arg(long)]
         path: String,

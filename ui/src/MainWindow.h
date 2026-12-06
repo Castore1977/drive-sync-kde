@@ -22,6 +22,7 @@ private slots:
     void onTrayActivated(QSystemTrayIcon::ActivationReason reason);
     void openSyncFolder();
     void chooseSyncFolder();
+    void startGoogleAuth();
     void loadRemoteFolders();
     void onFolderItemExpanded(QTreeWidgetItem* item);
     void onFolderItemChanged(QTreeWidgetItem* item, int column);
