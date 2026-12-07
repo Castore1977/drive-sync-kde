@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DriveSync
+Comment=Google Drive Sync (GNOME)
+Exec=%h/.local/bin/drivesync-gnome
+Icon=drivesync-synced
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=org.drivesync.GnomeUI

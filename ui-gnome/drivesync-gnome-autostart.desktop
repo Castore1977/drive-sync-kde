@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DriveSync
+Comment=Google Drive Sync Tray & Status UI (GNOME)
+Exec=%h/.local/bin/drivesync-gnome --background
+Icon=drivesync-synced
+Terminal=false
+Categories=Network;FileTransfer;
+X-GNOME-Autostart-Delay=3

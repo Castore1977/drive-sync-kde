@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.drivesync.Daemon1
+Exec=%h/.local/bin/drive-syncd daemon
+SystemdService=drive-syncd.service

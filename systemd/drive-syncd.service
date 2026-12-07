@@ -2,7 +2,7 @@
 Description=DriveSyncKDE Google Drive Sync Daemon
 After=network-online.target graphical-session.target dbus.service
 Wants=network-online.target
-PartOf=dbus.service
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
@@ -13,4 +13,4 @@ KillSignal=SIGTERM
 TimeoutStopSec=15
 
 [Install]
-WantedBy=default.target
+WantedBy=default.target graphical-session.target
