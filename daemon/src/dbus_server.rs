@@ -1,8 +1,10 @@
 use crate::power::{PowerMonitor, PowerOverride};
 use crate::sync_engine::{DaemonEvent, SyncEngine};
 use anyhow::Result;
+use futures_util::StreamExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, Mutex};
 use tracing::{error, info, warn};
 use zbus::{interface, object_server::SignalEmitter};
@@ -270,48 +272,161 @@ impl DriveSyncDbus {
     ) -> zbus::Result<()>;
 }
 
-pub async fn start_dbus_server(
+const DBUS_NAME: &str = "org.drivesync.Daemon1";
+const DBUS_PATH: &str = "/org/drivesync/Daemon1";
+
+async fn connect_dbus(
     engine: Arc<SyncEngine>,
     power: Arc<PowerMonitor>,
-    mut events_rx: broadcast::Receiver<DaemonEvent>,
+    pending_auth: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 ) -> Result<zbus::Connection> {
     let iface = DriveSyncDbus {
         engine,
         power,
-        pending_auth: Arc::new(Mutex::new(None)),
+        pending_auth,
     };
     let conn = zbus::connection::Builder::session()?
-        .name("org.drivesync.Daemon1")?
-        .serve_at("/org/drivesync/Daemon1", iface)?
+        .name(DBUS_NAME)?
+        .serve_at(DBUS_PATH, iface)?
         .build()
         .await?;
+    info!("Server D-Bus attivo su {DBUS_NAME}");
+    Ok(conn)
+}
 
-    info!("Server D-Bus attivo su org.drivesync.Daemon1");
+async fn run_dbus_connection(
+    conn: zbus::Connection,
+    mut events_rx: broadcast::Receiver<DaemonEvent>,
+) -> &'static str {
+    let Ok(iface_ref) = conn
+        .object_server()
+        .interface::<_, DriveSyncDbus>(DBUS_PATH)
+        .await
+    else {
+        return "interfaccia D-Bus non trovata";
+    };
 
-    let conn_clone = conn.clone();
+    let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&conn).await else {
+        return "impossibile creare DBusProxy";
+    };
+    let Ok(mut name_lost_stream) = dbus_proxy.receive_name_lost().await else {
+        return "impossibile monitorare NameLost";
+    };
+    let Ok(well_known_name) = zbus::names::BusName::try_from(DBUS_NAME) else {
+        return "nome D-Bus non valido";
+    };
+
+    let mut health_tick = tokio::time::interval(Duration::from_secs(30));
+    health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    health_tick.tick().await; // consuma il tick immediato
+
+    loop {
+        tokio::select! {
+            ev = events_rx.recv() => {
+                match ev {
+                    Ok(ev) => {
+                        let emitter = iface_ref.signal_emitter();
+                        let res = match ev {
+                            DaemonEvent::QueueUpdated => {
+                                DriveSyncDbus::queue_updated(emitter).await
+                            }
+                            DaemonEvent::GlobalStateChanged(st) => {
+                                DriveSyncDbus::global_state_changed(emitter, &st).await
+                            }
+                            DaemonEvent::PathBadgeChanged(p, b) => {
+                                DriveSyncDbus::path_badge_changed(emitter, &p, &b).await
+                            }
+                        };
+                        if let Err(e) = res {
+                            warn!("Errore invio segnale D-Bus: {e}");
+                            return "errore invio segnale D-Bus";
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return "canale eventi chiuso",
+                }
+            }
+            sig = name_lost_stream.next() => {
+                match sig {
+                    Some(signal) => {
+                        if let Ok(args) = signal.args() {
+                            if args.name() == DBUS_NAME {
+                                return "nome D-Bus perso (NameLost)";
+                            }
+                        }
+                    }
+                    None => return "socket D-Bus chiuso",
+                }
+            }
+            _ = health_tick.tick() => {
+                match dbus_proxy.get_name_owner(well_known_name.clone()).await {
+                    Ok(owner) => {
+                        if let Some(unique) = conn.unique_name() {
+                            if owner.as_str() != unique.as_str() {
+                                return "proprietà nome D-Bus persa";
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Health check D-Bus fallito: {e}");
+                        return "health check D-Bus fallito";
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn start_dbus_server(
+    engine: Arc<SyncEngine>,
+    power: Arc<PowerMonitor>,
+    events_rx: broadcast::Receiver<DaemonEvent>,
+) -> Result<()> {
+    let pending_auth = Arc::new(Mutex::new(None));
+    let initial_conn = connect_dbus(
+        Arc::clone(&engine),
+        Arc::clone(&power),
+        Arc::clone(&pending_auth),
+    )
+    .await?;
+
     tokio::spawn(async move {
-        let Ok(iface_ref) = conn_clone
-            .object_server()
-            .interface::<_, DriveSyncDbus>("/org/drivesync/Daemon1")
-            .await
-        else {
-            return;
-        };
-        while let Ok(ev) = events_rx.recv().await {
-            let emitter = iface_ref.signal_emitter();
-            match ev {
-                DaemonEvent::QueueUpdated => {
-                    let _ = DriveSyncDbus::queue_updated(emitter).await;
-                }
-                DaemonEvent::GlobalStateChanged(st) => {
-                    let _ = DriveSyncDbus::global_state_changed(emitter, &st).await;
-                }
-                DaemonEvent::PathBadgeChanged(p, b) => {
-                    let _ = DriveSyncDbus::path_badge_changed(emitter, &p, &b).await;
+        let mut conn = initial_conn;
+        let mut rx = events_rx;
+
+        loop {
+            let reason = run_dbus_connection(conn, rx).await;
+            if reason == "canale eventi chiuso" {
+                break;
+            }
+            warn!("Connessione D-Bus interrotta ({reason}): tentativo di riconnessione...");
+
+            let mut backoff_secs = 2u64;
+            loop {
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                match connect_dbus(
+                    Arc::clone(&engine),
+                    Arc::clone(&power),
+                    Arc::clone(&pending_auth),
+                )
+                .await
+                {
+                    Ok(new_conn) => {
+                        conn = new_conn;
+                        rx = engine.events_tx.subscribe();
+                        info!("Server D-Bus riconnesso con successo su {DBUS_NAME}");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Riconnessione D-Bus fallita ({e}), nuovo tentativo tra {backoff_secs}s..."
+                        );
+                        backoff_secs = (backoff_secs * 2).min(15);
+                    }
                 }
             }
         }
     });
 
-    Ok(conn)
+    Ok(())
 }

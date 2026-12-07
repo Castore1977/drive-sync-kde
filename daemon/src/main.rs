@@ -238,7 +238,7 @@ async fn main() -> Result<()> {
                 }
             }
 
-            let _dbus_conn = start_dbus_server(Arc::clone(&engine), Arc::clone(&power), events_rx).await?;
+            start_dbus_server(Arc::clone(&engine), Arc::clone(&power), events_rx).await?;
             info!("drive-syncd avviato su {}", sync_root.display());
 
             tokio::select! {
