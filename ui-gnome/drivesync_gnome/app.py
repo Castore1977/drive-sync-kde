@@ -128,6 +128,8 @@ class DriveSyncWindow(Adw.ApplicationWindow):
 
         self._updating_power_radios = False
         self._sync_root = ""
+        self._last_queue_sig: tuple = ()
+        self._last_activity_sig: tuple = ()
 
         # Root layout: Adw.ToolbarView + HeaderBar + ViewSwitcher
         toolbar_view = Adw.ToolbarView()
@@ -515,18 +517,24 @@ class DriveSyncWindow(Adw.ApplicationWindow):
 
         # Pending queue
         items = self._app.client.get_pending_queue()
-        self._queue_empty_label.set_visible(len(items) == 0)
-        self._queue_scroll.set_visible(len(items) > 0)
-        _clear_listbox(self._queue_list)
-        for it in items:
-            subtitle_parts = [format_direction(it.direction), it.status, format_bytes(it.bytes_total)]
-            if it.error:
-                subtitle_parts.append(it.error)
-            row = Adw.ActionRow(
-                title=GLib.markup_escape_text(it.rel_path),
-                subtitle=GLib.markup_escape_text(" · ".join(subtitle_parts)),
-            )
-            self._queue_list.append(row)
+        queue_sig = tuple(
+            (it.rel_path, it.direction, it.status, it.bytes_total, it.error)
+            for it in items
+        )
+        if queue_sig != self._last_queue_sig:
+            self._last_queue_sig = queue_sig
+            self._queue_empty_label.set_visible(len(items) == 0)
+            self._queue_scroll.set_visible(len(items) > 0)
+            _clear_listbox(self._queue_list)
+            for it in items:
+                subtitle_parts = [format_direction(it.direction), it.status, format_bytes(it.bytes_total)]
+                if it.error:
+                    subtitle_parts.append(it.error)
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(it.rel_path),
+                    subtitle=GLib.markup_escape_text(" · ".join(subtitle_parts)),
+                )
+                self._queue_list.append(row)
 
         self.refresh_activity()
 
@@ -541,6 +549,21 @@ class DriveSyncWindow(Adw.ApplicationWindow):
         filtered, up_count, down_count, err_count = filter_activity_items(
             all_items, dir_filter
         )
+
+        act_sig = (
+            t_idx,
+            d_idx,
+            up_count,
+            down_count,
+            err_count,
+            tuple(
+                (it.timestamp, it.rel_path, it.direction, it.outcome, it.bytes_total, it.detail)
+                for it in filtered
+            ),
+        )
+        if act_sig == self._last_activity_sig:
+            return
+        self._last_activity_sig = act_sig
 
         _clear_listbox(self._activity_list)
         for it in filtered:
@@ -591,6 +614,7 @@ class DriveSyncApplication(Adw.Application):
         self.client = DaemonClient(on_changed=self._schedule_refresh)
         self._tray: StatusNotifierTray | None = None
         self._refresh_timer_id = 0
+        self._pending_refresh_id = 0
         self._notified_auth = False
         self._sync_root = ""
 
@@ -616,6 +640,9 @@ class DriveSyncApplication(Adw.Application):
         self.show_window()
 
     def do_shutdown(self) -> None:
+        if self._pending_refresh_id:
+            GLib.source_remove(self._pending_refresh_id)
+            self._pending_refresh_id = 0
         if self._refresh_timer_id:
             GLib.source_remove(self._refresh_timer_id)
             self._refresh_timer_id = 0
@@ -670,9 +697,12 @@ class DriveSyncApplication(Adw.Application):
         self.quit()
 
     def _schedule_refresh(self) -> None:
-        GLib.idle_add(self._idle_refresh)
+        if self._pending_refresh_id:
+            return
+        self._pending_refresh_id = GLib.timeout_add(750, self._debounced_refresh)
 
-    def _idle_refresh(self) -> bool:
+    def _debounced_refresh(self) -> bool:
+        self._pending_refresh_id = 0
         self.refresh_all()
         return False
 
@@ -681,6 +711,9 @@ class DriveSyncApplication(Adw.Application):
         return True
 
     def refresh_all(self) -> None:
+        if self._pending_refresh_id:
+            GLib.source_remove(self._pending_refresh_id)
+            self._pending_refresh_id = 0
         st = self.client.get_status()
         self._sync_root = st.sync_root
 

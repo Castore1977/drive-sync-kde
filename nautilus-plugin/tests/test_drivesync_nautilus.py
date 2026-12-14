@@ -164,46 +164,33 @@ class DriveSyncNautilusTests(unittest.TestCase):
 
     def test_ignores_non_local_and_outside_sync_root(self) -> None:
         remote = _FakeFileInfo("/home/user/Drive/a.txt", scheme="sftp")
-        res = self.provider.update_file_info_full(self.provider, 1, "c1", remote)
-        self.assertEqual(res, FAKE_NAUTILUS.OperationResult.COMPLETE)
+        self.provider.update_file_info(remote)
         self.assertEqual(self.proxy.calls, [])
 
         outside = _FakeFileInfo("/home/user/Downloads/a.txt")
-        res = self.provider.update_file_info_full(self.provider, 2, "c2", outside)
-        self.assertEqual(res, FAKE_NAUTILUS.OperationResult.COMPLETE)
+        self.provider.update_file_info(outside)
         self.assertEqual(self.proxy.calls, [])
 
     def test_async_badge_fetch_caches_and_applies_emblem(self) -> None:
         finfo = _FakeFileInfo("/home/user/Drive/report.pdf")
-        res = self.provider.update_file_info_full(self.provider, 10, "c10", finfo)
-        self.assertEqual(res, FAKE_NAUTILUS.OperationResult.IN_PROGRESS)
+        self.provider.update_file_info(finfo)
+        self.assertEqual(len(self.proxy.calls), 1)
+
+        # Duplicate call while in-flight is deduplicated
+        self.provider.update_file_info(finfo)
         self.assertEqual(len(self.proxy.calls), 1)
 
         method, _params, _cancellable, callback = self.proxy.calls[0]
         self.assertEqual(method, "GetPathBadge")
         callback(self.proxy, _FakeVariant(("synced",)))
 
-        self.assertEqual(finfo.emblems, ["drivesync-synced"])
-        self.assertEqual(len(FAKE_NAUTILUS.completed_calls), 1)
+        self.assertEqual(finfo.invalidated, 1)
 
-        # Second call should be served synchronously from cache
+        # Re-triggered call serves emblem synchronously from cache
         finfo2 = _FakeFileInfo("/home/user/Drive/report.pdf")
-        res2 = self.provider.update_file_info_full(self.provider, 11, "c11", finfo2)
-        self.assertEqual(res2, FAKE_NAUTILUS.OperationResult.COMPLETE)
+        self.provider.update_file_info(finfo2)
         self.assertEqual(finfo2.emblems, ["drivesync-synced"])
         self.assertEqual(len(self.proxy.calls), 1)
-
-    def test_cancel_update_skips_completion_callback(self) -> None:
-        finfo = _FakeFileInfo("/home/user/Drive/big.zip")
-        res = self.provider.update_file_info_full(self.provider, 20, "c20", finfo)
-        self.assertEqual(res, FAKE_NAUTILUS.OperationResult.IN_PROGRESS)
-
-        self.provider.cancel_update(self.provider, 20)
-        _method, _params, _cancellable, callback = self.proxy.calls[0]
-        callback(self.proxy, _FakeVariant(("syncing",)))
-
-        self.assertEqual(finfo.emblems, [])
-        self.assertEqual(FAKE_NAUTILUS.completed_calls, [])
 
     def test_dbus_signals_update_cache_and_invalidate(self) -> None:
         path = "/home/user/Drive/notes.md"

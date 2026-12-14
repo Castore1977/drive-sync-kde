@@ -96,17 +96,13 @@ def path_is_inside_root(path: str, sync_root: str | None) -> bool:
     return norm_path.startswith(prefix)
 
 
-def _handle_key(handle: Any) -> Any:
-    """Return a stable dictionary key for a Nautilus operation handle."""
-    try:
-        hash(handle)
-        return handle
-    except TypeError:
-        return id(handle)
-
-
 class DriveSyncOverlayProvider(GObject.GObject, Nautilus.InfoProvider):
-    """Nautilus InfoProvider showing DriveSync status emblems via D-Bus."""
+    """Nautilus InfoProvider showing DriveSync status emblems via D-Bus.
+
+    Uses ``update_file_info`` with async D-Bus queries and
+    ``file_info.invalidate_extension_info()`` to avoid the ``OperationHandle`` /
+    ``update_file_info_full`` bug in nautilus-python 4.2 + Nautilus 51.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -117,7 +113,7 @@ class DriveSyncOverlayProvider(GObject.GObject, Nautilus.InfoProvider):
 
         self._cache: OrderedDict[str, str] = OrderedDict()
         self._tracked_files: OrderedDict[str, Any] = OrderedDict()
-        self._pending_handles: dict[Any, Gio.Cancellable] = {}
+        self._in_flight: set[str] = set()
 
         self._watch_id: int = Gio.bus_watch_name(
             Gio.BusType.SESSION,
@@ -153,6 +149,7 @@ class DriveSyncOverlayProvider(GObject.GObject, Nautilus.InfoProvider):
         self._daemon_available = False
         self._proxy = None
         self._cache.clear()
+        self._in_flight.clear()
         self._invalidate_all_tracked()
 
     def _on_proxy_ready(self, _source: Any, result: Gio.AsyncResult) -> None:
@@ -166,6 +163,7 @@ class DriveSyncOverlayProvider(GObject.GObject, Nautilus.InfoProvider):
         self._proxy.connect("g-signal", self._on_dbus_signal)
         self._refresh_sync_root()
         self._cache.clear()
+        self._in_flight.clear()
         self._invalidate_all_tracked()
 
     def _refresh_sync_root(self) -> None:
@@ -244,26 +242,20 @@ class DriveSyncOverlayProvider(GObject.GObject, Nautilus.InfoProvider):
     # Nautilus.InfoProvider implementation
     # ------------------------------------------------------------------
 
-    def update_file_info_full(
-        self,
-        provider: Nautilus.InfoProvider,
-        handle: Any,
-        closure: Any,
-        file_info: Nautilus.FileInfo,
-    ) -> Nautilus.OperationResult:
+    def update_file_info(self, file_info: Nautilus.FileInfo) -> None:
         if file_info.get_uri_scheme() != "file":
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         location = file_info.get_location()
         if location is None:
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         path = location.get_path()
         if not path:
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         if not path_is_inside_root(path, self._sync_root):
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         self._track_file(path, file_info)
 
@@ -271,19 +263,17 @@ class DriveSyncOverlayProvider(GObject.GObject, Nautilus.InfoProvider):
         if cached is not None:
             self._cache.move_to_end(path)
             self._apply_badge(file_info, cached)
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         if not self._daemon_available or self._proxy is None:
-            return Nautilus.OperationResult.COMPLETE
+            return
 
-        cancellable = Gio.Cancellable()
-        handle_key = _handle_key(handle)
-        self._pending_handles[handle_key] = cancellable
+        if path in self._in_flight:
+            return
+        self._in_flight.add(path)
 
         def _on_badge_reply(proxy: Gio.DBusProxy, result: Gio.AsyncResult) -> None:
-            self._pending_handles.pop(handle_key, None)
-            if cancellable.is_cancelled():
-                return
+            self._in_flight.discard(path)
             try:
                 variant = proxy.call_finish(result)
                 (badge,) = variant.unpack()
@@ -293,27 +283,15 @@ class DriveSyncOverlayProvider(GObject.GObject, Nautilus.InfoProvider):
                 badge = "none"
 
             self._set_cache(path, badge)
-            self._apply_badge(file_info, badge)
-            Nautilus.info_provider_update_complete_invoke(
-                closure,
-                provider,
-                handle,
-                Nautilus.OperationResult.COMPLETE,
-            )
+            tracked = self._tracked_files.get(path)
+            if tracked is not None:
+                tracked.invalidate_extension_info()
 
         self._proxy.call(
             "GetPathBadge",
             GLib.Variant("(s)", (path,)),
             Gio.DBusCallFlags.NONE,
             DBUS_TIMEOUT_MS,
-            cancellable,
+            None,
             _on_badge_reply,
         )
-        return Nautilus.OperationResult.IN_PROGRESS
-
-    def cancel_update(
-        self, _provider: Nautilus.InfoProvider, handle: Any
-    ) -> None:
-        cancellable = self._pending_handles.pop(_handle_key(handle), None)
-        if cancellable is not None:
-            cancellable.cancel()

@@ -1,14 +1,16 @@
-"""Pure-D-Bus StatusNotifierItem + com.canonical.dbusmenu tray icon for GNOME.
+"""StatusNotifierItem + DBusMenu tray icon for DriveSync GNOME UI.
 
-Works with GNOME's AppIndicator extension (appindicatorsupport@rgcjonas.gmail.com)
-with zero GTK3 or Qt6 dependencies.
+Exports ``org.kde.StatusNotifierItem`` at ``/StatusNotifierItem`` and
+``com.canonical.dbusmenu`` at ``/MenuBar`` on the session D-Bus so GNOME's
+AppIndicator / KStatusNotifierItem extension displays the tray icon and menu
+without requiring GTK3 / libayatana-appindicator.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from typing import Callable
+from typing import Any, Callable
 
 import gi
 
@@ -22,24 +24,45 @@ from .dbus_client import DaemonStatus
 LOG = logging.getLogger("drivesync.gnome.tray")
 
 SNI_PATH = "/StatusNotifierItem"
+SNI_IFACE = "org.kde.StatusNotifierItem"
 MENU_PATH = "/MenuBar"
+MENU_IFACE = "com.canonical.dbusmenu"
 WATCHER_NAME = "org.kde.StatusNotifierWatcher"
 WATCHER_PATH = "/StatusNotifierWatcher"
 WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
 
-SNI_XML = """
+ID_ROOT = 0
+ID_STATUS = 1
+ID_SHOW = 2
+ID_OPEN_FOLDER = 3
+ID_SEP_1 = 4
+ID_POWER_AUTO = 5
+ID_POWER_FORCE = 6
+ID_POWER_PAUSE = 7
+ID_SEP_2 = 8
+ID_REAUTH = 9
+ID_SEP_3 = 10
+ID_QUIT = 11
+
+SNI_INTROSPECTION_XML = """
 <node>
   <interface name="org.kde.StatusNotifierItem">
     <property name="Category" type="s" access="read"/>
     <property name="Id" type="s" access="read"/>
     <property name="Title" type="s" access="read"/>
     <property name="Status" type="s" access="read"/>
-    <property name="WindowId" type="i" access="read"/>
-    <property name="IconName" type="s" access="read"/>
+    <property name="WindowId" type="u" access="read"/>
     <property name="IconThemePath" type="s" access="read"/>
-    <property name="Menu" type="o" access="read"/>
-    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionMovieName" type="s" access="read"/>
     <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
     <method name="ContextMenu">
       <arg name="x" type="i" direction="in"/>
       <arg name="y" type="i" direction="in"/>
@@ -58,6 +81,8 @@ SNI_XML = """
     </method>
     <signal name="NewTitle"/>
     <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
     <signal name="NewToolTip"/>
     <signal name="NewStatus">
       <arg name="status" type="s"/>
@@ -66,7 +91,7 @@ SNI_XML = """
 </node>
 """
 
-DBUSMENU_XML = """
+DBUSMENU_INTROSPECTION_XML = """
 <node>
   <interface name="com.canonical.dbusmenu">
     <property name="Version" type="u" access="read"/>
@@ -109,51 +134,76 @@ DBUSMENU_XML = """
       <arg name="updatesNeeded" type="ai" direction="out"/>
       <arg name="idErrors" type="ai" direction="out"/>
     </method>
+    <signal name="ItemsPropertiesUpdated">
+      <arg name="updatedProps" type="a(ia{sv})"/>
+      <arg name="removedProps" type="a(ias)"/>
+    </signal>
     <signal name="LayoutUpdated">
       <arg name="revision" type="u"/>
       <arg name="parent" type="i"/>
+    </signal>
+    <signal name="ItemActivationRequested">
+      <arg name="id" type="i"/>
+      <arg name="timestamp" type="u"/>
     </signal>
   </interface>
 </node>
 """
 
-ID_STATUS = 1
-ID_REAUTH = 2
-ID_SEP1 = 3
-ID_SHOW = 4
-ID_OPEN_DIR = 5
-ID_POWER_SUB = 6
-ID_POWER_AUTO = 61
-ID_POWER_FORCE = 62
-ID_POWER_PAUSE = 63
-ID_SEP2 = 7
-ID_QUIT = 8
+
+def _default_icon_theme_path() -> str:
+    xdg_data_home = os.environ.get(
+        "XDG_DATA_HOME", os.path.expanduser("~/.local/share")
+    )
+    return os.path.join(xdg_data_home, "drivesync", "icons")
 
 
 def status_to_icon_name(status: DaemonStatus) -> str:
-    """Choose the best emblem/status icon name for the current daemon status."""
-    if not status.connected or status.state == "needs_auth":
+    """Map daemon status to a DriveSync SVG icon name."""
+    if not status.connected:
+        return "drivesync-error"
+    if status.state in ("needs_auth", "error"):
         return "drivesync-error"
     if status.state == "paused":
         return "drivesync-paused"
-    if status.pending_count > 0:
+    if status.state == "syncing" or status.pending_count > 0:
         return "drivesync-syncing"
     return "drivesync-synced"
 
 
 def status_to_tooltip(status: DaemonStatus) -> str:
+    """Build a human-readable Italian tooltip for the tray icon."""
     if not status.connected:
-        return "DriveSync — Demone offline"
+        return "DriveSync — Demone non raggiungibile"
     if status.state == "needs_auth":
         return "DriveSync — Login Google richiesto"
-    return f"DriveSync — {status.detail} ({status.pending_count} file in coda)"
+    detail = status.detail or status.state
+    base = f"DriveSync — {detail}"
+    if status.pending_count > 0:
+        return f"{base} ({status.pending_count} file in coda)"
+    return base
+
+
+def _variant_props(props: dict[str, Any]) -> dict[str, GLib.Variant]:
+    out: dict[str, GLib.Variant] = {}
+    for key, val in props.items():
+        if isinstance(val, bool):
+            out[key] = GLib.Variant("b", val)
+        elif isinstance(val, int):
+            out[key] = GLib.Variant("i", val)
+        elif isinstance(val, str):
+            out[key] = GLib.Variant("s", val)
+    return out
 
 
 class StatusNotifierTray:
-    """Exports StatusNotifierItem + DBusMenu on the session bus."""
+    """Session D-Bus StatusNotifierItem + DBusMenu implementation."""
+
+    _instance_counter = 0
 
     def __init__(
         self,
+        *,
         on_toggle_window: Callable[[], None],
         on_show_window: Callable[[], None],
         on_open_folder: Callable[[], None],
@@ -169,52 +219,100 @@ class StatusNotifierTray:
         self._on_quit = on_quit
 
         self._status = DaemonStatus()
-        self._icon_name = "drivesync-synced"
-        self._tooltip = "DriveSync — Avvio..."
         self._revision = 1
-
-        xdg_data = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
-        emblems_dir = os.path.join(xdg_data, "icons", "hicolor", "scalable", "emblems")
-        self._icon_theme_path = emblems_dir if os.path.isdir(emblems_dir) else ""
+        self._icon_theme_path = _default_icon_theme_path()
 
         self._conn: Gio.DBusConnection | None = None
         self._sni_reg_id = 0
         self._menu_reg_id = 0
+        self._name_owner_id = 0
         self._watcher_watch_id = 0
 
+        StatusNotifierTray._instance_counter += 1
+        self._bus_name = (
+            f"org.kde.StatusNotifierItem-{os.getpid()}-{StatusNotifierTray._instance_counter}"
+        )
+
+        self._setup_dbus()
+
+    def _setup_dbus(self) -> None:
         try:
             self._conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            sni_info = Gio.DBusNodeInfo.new_for_xml(SNI_XML)
-            menu_info = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_XML)
-
-            self._sni_reg_id = self._conn.register_object(
-                SNI_PATH,
-                sni_info.interfaces[0],
-                self._handle_sni_method,
-                self._handle_sni_get_prop,
-                None,
-            )
-            self._menu_reg_id = self._conn.register_object(
-                MENU_PATH,
-                menu_info.interfaces[0],
-                self._handle_menu_method,
-                self._handle_menu_get_prop,
-                None,
-            )
-            self._watcher_watch_id = Gio.bus_watch_name_on_connection(
-                self._conn,
-                WATCHER_NAME,
-                Gio.BusNameWatcherFlags.NONE,
-                self._on_watcher_appeared,
-                None,
-            )
         except GLib.Error as exc:
-            LOG.warning("Unable to register StatusNotifierItem: %s", exc)
+            LOG.warning("Session D-Bus unavailable for tray icon: %s", exc)
+            self._conn = None
+            return
+
+        sni_node = Gio.DBusNodeInfo.new_for_xml(SNI_INTROSPECTION_XML)
+        menu_node = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_INTROSPECTION_XML)
+
+        self._sni_reg_id = self._conn.register_object(
+            SNI_PATH,
+            sni_node.interfaces[0],
+            self._handle_sni_method,
+            self._handle_sni_get_property,
+            None,
+        )
+        self._menu_reg_id = self._conn.register_object(
+            MENU_PATH,
+            menu_node.interfaces[0],
+            self._handle_menu_method,
+            self._handle_menu_get_property,
+            None,
+        )
+
+        self._name_owner_id = Gio.bus_own_name_on_connection(
+            self._conn,
+            self._bus_name,
+            Gio.BusNameOwnerFlags.NONE,
+            self._on_name_acquired,
+            None,
+        )
+        self._watcher_watch_id = Gio.bus_watch_name_on_connection(
+            self._conn,
+            WATCHER_NAME,
+            Gio.BusNameWatcherFlags.NONE,
+            self._on_watcher_appeared,
+            None,
+        )
+
+    def _on_name_acquired(self, _conn: Gio.DBusConnection, _name: str) -> None:
+        self._register_with_watcher()
+
+    def _on_watcher_appeared(
+        self, _conn: Gio.DBusConnection, _name: str, _owner: str
+    ) -> None:
+        self._register_with_watcher()
+
+    def _register_with_watcher(self) -> None:
+        if self._conn is None:
+            return
+        self._conn.call(
+            WATCHER_NAME,
+            WATCHER_PATH,
+            WATCHER_IFACE,
+            "RegisterStatusNotifierItem",
+            GLib.Variant("(s)", (self._bus_name,)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+            self._on_register_done,
+        )
+
+    def _on_register_done(self, conn: Gio.DBusConnection, result: Gio.AsyncResult) -> None:
+        try:
+            conn.call_finish(result)
+        except GLib.Error as exc:
+            LOG.debug("RegisterStatusNotifierItem failed: %s", exc)
 
     def close(self) -> None:
         if self._watcher_watch_id:
             Gio.bus_unwatch_name(self._watcher_watch_id)
             self._watcher_watch_id = 0
+        if self._name_owner_id:
+            Gio.bus_unown_name(self._name_owner_id)
+            self._name_owner_id = 0
         if self._conn is not None:
             if self._sni_reg_id:
                 self._conn.unregister_object(self._sni_reg_id)
@@ -222,220 +320,187 @@ class StatusNotifierTray:
             if self._menu_reg_id:
                 self._conn.unregister_object(self._menu_reg_id)
                 self._menu_reg_id = 0
-
-    def _on_watcher_appeared(
-        self, conn: Gio.DBusConnection, _name: str, _owner: str
-    ) -> None:
-        unique_name = conn.get_unique_name()
-        if not unique_name:
-            return
-        conn.call(
-            WATCHER_NAME,
-            WATCHER_PATH,
-            WATCHER_IFACE,
-            "RegisterStatusNotifierItem",
-            GLib.Variant("(s)", (unique_name,)),
-            None,
-            Gio.DBusCallFlags.NONE,
-            2000,
-            None,
-            None,
-        )
+            self._conn = None
 
     def update(self, status: DaemonStatus) -> None:
+        """Update icon, tooltip, and menu items from daemon status."""
+        if self._revision > 1 and status == self._status:
+            return
         self._status = status
-        new_icon = status_to_icon_name(status)
-        new_tip = status_to_tooltip(status)
-
-        icon_changed = new_icon != self._icon_name
-        tip_changed = new_tip != self._tooltip
-        self._icon_name = new_icon
-        self._tooltip = new_tip
         self._revision += 1
 
         if self._conn is None:
             return
-        if icon_changed:
+
+        sni_status = self._sni_status()
+        for signal_name, params in (
+            ("NewIcon", None),
+            ("NewToolTip", None),
+            ("NewStatus", GLib.Variant("(s)", (sni_status,))),
+        ):
+            try:
+                self._conn.emit_signal(
+                    None, SNI_PATH, SNI_IFACE, signal_name, params
+                )
+            except GLib.Error as exc:
+                LOG.debug("Failed to emit SNI signal %s: %s", signal_name, exc)
+
+        try:
             self._conn.emit_signal(
-                None, SNI_PATH, "org.kde.StatusNotifierItem", "NewIcon", None
+                None,
+                MENU_PATH,
+                MENU_IFACE,
+                "LayoutUpdated",
+                GLib.Variant("(ui)", (self._revision, ID_ROOT)),
             )
-        if tip_changed:
-            self._conn.emit_signal(
-                None, SNI_PATH, "org.kde.StatusNotifierItem", "NewToolTip", None
-            )
-        self._conn.emit_signal(
-            None,
-            MENU_PATH,
-            "com.canonical.dbusmenu",
-            "LayoutUpdated",
-            GLib.Variant("(ui)", (self._revision, 0)),
-        )
+        except GLib.Error as exc:
+            LOG.debug("Failed to emit LayoutUpdated: %s", exc)
+
+    def _sni_status(self) -> str:
+        if not self._status.connected or self._status.state in ("needs_auth", "error"):
+            return "NeedsAttention"
+        return "Active"
 
     # ------------------------------------------------------------------
     # StatusNotifierItem D-Bus handlers
     # ------------------------------------------------------------------
 
-    def _handle_sni_get_prop(
-        self, _conn, _sender, _path, _iface, prop_name: str
-    ) -> GLib.Variant | None:
-        if prop_name == "Category":
-            return GLib.Variant("s", "ApplicationStatus")
-        if prop_name == "Id":
-            return GLib.Variant("s", "drivesync")
-        if prop_name == "Title":
-            return GLib.Variant("s", "DriveSync")
-        if prop_name == "Status":
-            return GLib.Variant("s", "Active")
-        if prop_name == "WindowId":
-            return GLib.Variant("i", 0)
-        if prop_name == "IconName":
-            return GLib.Variant("s", self._icon_name)
-        if prop_name == "IconThemePath":
-            return GLib.Variant("s", self._icon_theme_path)
-        if prop_name == "Menu":
-            return GLib.Variant("o", MENU_PATH)
-        if prop_name == "ItemIsMenu":
-            return GLib.Variant("b", False)
-        if prop_name == "ToolTip":
-            return GLib.Variant(
-                "(sa(iiay)ss)", (self._icon_name, [], "DriveSync", self._tooltip)
-            )
-        return None
-
     def _handle_sni_method(
-        self, _conn, _sender, _path, _iface, method_name: str, _params, invocation
+        self,
+        _conn: Any,
+        _sender: Any,
+        _object_path: str,
+        _interface_name: str,
+        method_name: str,
+        _parameters: GLib.Variant,
+        invocation: Any,
     ) -> None:
         if method_name in ("Activate", "SecondaryActivate"):
-            GLib.idle_add(self._on_toggle_window)
+            self._on_toggle_window()
         invocation.return_value(None)
 
-    # ------------------------------------------------------------------
-    # com.canonical.dbusmenu D-Bus handlers
-    # ------------------------------------------------------------------
-
-    def _build_menu_nodes(self) -> dict[int, tuple[dict[str, GLib.Variant], list[int]]]:
-        reauth_label = (
-            "⚠ LOGIN RICHIESTO — Accedi con Google"
-            if self._status.state == "needs_auth"
-            else "Riautentica Google (Browser)..."
-        )
-        mode = self._status.power_mode
-
-        def _radio(label: str, active: bool) -> dict[str, GLib.Variant]:
-            return {
-                "label": GLib.Variant("s", label),
-                "toggle-type": GLib.Variant("s", "radio"),
-                "toggle-state": GLib.Variant("i", 1 if active else 0),
-                "enabled": GLib.Variant("b", True),
-                "visible": GLib.Variant("b", True),
-            }
-
-        return {
-            0: (
-                {"children-display": GLib.Variant("s", "submenu")},
-                [
-                    ID_STATUS,
-                    ID_REAUTH,
-                    ID_SEP1,
-                    ID_SHOW,
-                    ID_OPEN_DIR,
-                    ID_POWER_SUB,
-                    ID_SEP2,
-                    ID_QUIT,
-                ],
-            ),
-            ID_STATUS: (
-                {
-                    "label": GLib.Variant("s", self._tooltip),
-                    "enabled": GLib.Variant("b", False),
-                    "visible": GLib.Variant("b", True),
-                },
-                [],
-            ),
-            ID_REAUTH: (
-                {
-                    "label": GLib.Variant("s", reauth_label),
-                    "enabled": GLib.Variant("b", True),
-                    "visible": GLib.Variant("b", True),
-                },
-                [],
-            ),
-            ID_SEP1: ({"type": GLib.Variant("s", "separator"), "visible": GLib.Variant("b", True)}, []),
-            ID_SHOW: (
-                {
-                    "label": GLib.Variant("s", "Mostra Coda e Impostazioni"),
-                    "enabled": GLib.Variant("b", True),
-                    "visible": GLib.Variant("b", True),
-                },
-                [],
-            ),
-            ID_OPEN_DIR: (
-                {
-                    "label": GLib.Variant("s", "Apri cartella in File"),
-                    "enabled": GLib.Variant("b", bool(self._status.sync_root)),
-                    "visible": GLib.Variant("b", True),
-                },
-                [],
-            ),
-            ID_POWER_SUB: (
-                {
-                    "label": GLib.Variant("s", "Energia & Sync"),
-                    "children-display": GLib.Variant("s", "submenu"),
-                    "enabled": GLib.Variant("b", True),
-                    "visible": GLib.Variant("b", True),
-                },
-                [ID_POWER_AUTO, ID_POWER_FORCE, ID_POWER_PAUSE],
-            ),
-            ID_POWER_AUTO: (_radio("Auto (Power-Aware)", mode == "auto"), []),
-            ID_POWER_FORCE: (_radio("Forza Attivo", mode == "force"), []),
-            ID_POWER_PAUSE: (_radio("Pausa", mode == "pause"), []),
-            ID_SEP2: ({"type": GLib.Variant("s", "separator"), "visible": GLib.Variant("b", True)}, []),
-            ID_QUIT: (
-                {
-                    "label": GLib.Variant("s", "Esci"),
-                    "enabled": GLib.Variant("b", True),
-                    "visible": GLib.Variant("b", True),
-                },
-                [],
-            ),
-        }
-
-    def _serialize_node_tuple(
+    def _handle_sni_get_property(
         self,
-        nodes: dict[int, tuple[dict[str, GLib.Variant], list[int]]],
-        node_id: int,
-        depth: int,
-    ) -> tuple[int, dict[str, GLib.Variant], list[GLib.Variant]]:
-        props, children_ids = nodes.get(node_id, ({}, []))
-        children_variants: list[GLib.Variant] = []
-        if depth != 0:
-            next_depth = depth - 1 if depth > 0 else -1
-            for cid in children_ids:
-                child_tuple = self._serialize_node_tuple(nodes, cid, next_depth)
-                children_variants.append(GLib.Variant("(ia{sv}av)", child_tuple))
-        return (node_id, props, children_variants)
-
-    def _handle_menu_get_prop(
-        self, _conn, _sender, _path, _iface, prop_name: str
+        _conn: Any,
+        _sender: Any,
+        _object_path: str,
+        _interface_name: str,
+        property_name: str,
     ) -> GLib.Variant | None:
-        if prop_name == "Version":
-            return GLib.Variant("u", 3)
-        if prop_name == "TextDirection":
-            return GLib.Variant("s", "ltr")
-        if prop_name == "Status":
-            return GLib.Variant("s", "normal")
-        if prop_name == "IconThemePath":
-            paths = [self._icon_theme_path] if self._icon_theme_path else []
-            return GLib.Variant("as", paths)
-        return None
+        icon_name = status_to_icon_name(self._status)
+        tooltip = status_to_tooltip(self._status)
+        props: dict[str, GLib.Variant] = {
+            "Category": GLib.Variant("s", "ApplicationStatus"),
+            "Id": GLib.Variant("s", "drivesync-gnome"),
+            "Title": GLib.Variant("s", "DriveSync"),
+            "Status": GLib.Variant("s", self._sni_status()),
+            "WindowId": GLib.Variant("u", 0),
+            "IconThemePath": GLib.Variant("s", self._icon_theme_path),
+            "IconName": GLib.Variant("s", icon_name),
+            "IconPixmap": GLib.Variant("a(iiay)", []),
+            "OverlayIconName": GLib.Variant("s", ""),
+            "OverlayIconPixmap": GLib.Variant("a(iiay)", []),
+            "AttentionIconName": GLib.Variant("s", ""),
+            "AttentionIconPixmap": GLib.Variant("a(iiay)", []),
+            "AttentionMovieName": GLib.Variant("s", ""),
+            "ToolTip": GLib.Variant("(sa(iiay)ss)", (icon_name, [], "DriveSync", tooltip)),
+            "ItemIsMenu": GLib.Variant("b", False),
+            "Menu": GLib.Variant("o", MENU_PATH),
+        }
+        return props.get(property_name)
+
+    # ------------------------------------------------------------------
+    # DBusMenu layout & handlers
+    # ------------------------------------------------------------------
+
+    def _build_menu_items(self) -> list[tuple[int, dict[str, Any]]]:
+        st = self._status
+        mode = st.power_mode if st.connected else "auto"
+        has_root = bool(st.sync_root)
+
+        if not st.connected:
+            status_label = "Stato: Demone offline"
+        elif st.state == "needs_auth":
+            status_label = "Stato: Login Google richiesto"
+        elif st.pending_count > 0:
+            status_label = f"Stato: {st.detail or st.state} ({st.pending_count} in coda)"
+        else:
+            status_label = f"Stato: {st.detail or st.state}"
+
+        items: list[tuple[int, dict[str, Any]]] = [
+            (ID_STATUS, {"label": status_label, "enabled": False}),
+            (ID_SHOW, {"label": "Apri DriveSync", "enabled": True}),
+            (ID_OPEN_FOLDER, {"label": "Apri cartella sincronizzata", "enabled": has_root}),
+            (ID_SEP_1, {"type": "separator"}),
+            (
+                ID_POWER_AUTO,
+                {
+                    "label": "Sincronizzazione automatica",
+                    "enabled": st.connected,
+                    "toggle-type": "radio",
+                    "toggle-state": 1 if mode == "auto" else 0,
+                },
+            ),
+            (
+                ID_POWER_FORCE,
+                {
+                    "label": "Forza sincronizzazione (anche a batteria)",
+                    "enabled": st.connected,
+                    "toggle-type": "radio",
+                    "toggle-state": 1 if mode == "force" else 0,
+                },
+            ),
+            (
+                ID_POWER_PAUSE,
+                {
+                    "label": "Metti in pausa",
+                    "enabled": st.connected,
+                    "toggle-type": "radio",
+                    "toggle-state": 1 if mode == "pause" else 0,
+                },
+            ),
+            (ID_SEP_2, {"type": "separator"}),
+            (ID_REAUTH, {"label": "Accedi / Riautentica Google...", "enabled": st.connected}),
+            (ID_SEP_3, {"type": "separator"}),
+            (ID_QUIT, {"label": "Esci", "enabled": True}),
+        ]
+        return items
+
+    def _filter_props(
+        self, props: dict[str, Any], property_names: list[str]
+    ) -> dict[str, GLib.Variant]:
+        if property_names:
+            filtered = {k: v for k, v in props.items() if k in property_names}
+        else:
+            filtered = props
+        return _variant_props(filtered)
+
+    def _build_layout_tuple(
+        self, parent_id: int, recursion_depth: int, property_names: list[str]
+    ) -> tuple[int, dict[str, GLib.Variant], list[GLib.Variant]]:
+        items = self._build_menu_items()
+        if parent_id == ID_ROOT:
+            children: list[GLib.Variant] = []
+            if recursion_depth != 0:
+                for item_id, props in items:
+                    vprops = self._filter_props(props, property_names)
+                    children.append(GLib.Variant("(ia{sv}av)", (item_id, vprops, [])))
+            root_props = self._filter_props({"children-display": "submenu"}, property_names)
+            return (ID_ROOT, root_props, children)
+
+        for item_id, props in items:
+            if item_id == parent_id:
+                vprops = self._filter_props(props, property_names)
+                return (item_id, vprops, [])
+        return (parent_id, {}, [])
 
     def _trigger_menu_item(self, item_id: int) -> None:
-        if item_id == ID_REAUTH:
-            self._on_reauth()
-        elif item_id == ID_SHOW:
+        if item_id == ID_SHOW:
             self._on_show_window()
-        elif item_id == ID_OPEN_DIR:
+        elif item_id == ID_OPEN_FOLDER:
             self._on_open_folder()
+        elif item_id == ID_REAUTH:
+            self._on_reauth()
         elif item_id == ID_POWER_AUTO:
             self._on_power_mode("auto")
         elif item_id == ID_POWER_FORCE:
@@ -446,51 +511,68 @@ class StatusNotifierTray:
             self._on_quit()
 
     def _handle_menu_method(
-        self, _conn, _sender, _path, _iface, method_name: str, params, invocation
+        self,
+        _conn: Any,
+        _sender: Any,
+        _object_path: str,
+        _interface_name: str,
+        method_name: str,
+        parameters: GLib.Variant,
+        invocation: Any,
     ) -> None:
-        nodes = self._build_menu_nodes()
         if method_name == "GetLayout":
-            parent_id, depth, _prop_names = params.unpack()
-            layout_tuple = self._serialize_node_tuple(nodes, int(parent_id), int(depth))
+            parent_id, recursion_depth, prop_names = parameters.unpack()
+            layout = self._build_layout_tuple(parent_id, recursion_depth, list(prop_names))
             invocation.return_value(
-                GLib.Variant("(u(ia{sv}av))", (self._revision, layout_tuple))
+                GLib.Variant("(u(ia{sv}av))", (self._revision, layout))
             )
-            return
-
-        if method_name == "GetGroupProperties":
-            ids, _prop_names = params.unpack()
-            result = [(int(i), nodes[int(i)][0]) for i in ids if int(i) in nodes]
-            invocation.return_value(GLib.Variant("(a(ia{sv}))", (result,)))
-            return
-
-        if method_name == "GetProperty":
-            item_id, name = params.unpack()
-            props = nodes.get(int(item_id), ({}, []))[0]
-            val = props.get(name, GLib.Variant("s", ""))
+        elif method_name == "GetGroupProperties":
+            ids, prop_names = parameters.unpack()
+            item_map = dict(self._build_menu_items())
+            result_rows = []
+            for item_id in ids:
+                if item_id in item_map:
+                    result_rows.append(
+                        (item_id, self._filter_props(item_map[item_id], list(prop_names)))
+                    )
+            invocation.return_value(GLib.Variant("(a(ia{sv}))", (result_rows,)))
+        elif method_name == "GetProperty":
+            item_id, prop_name = parameters.unpack()
+            item_map = dict(self._build_menu_items())
+            props = item_map.get(item_id, {})
+            vprops = _variant_props(props)
+            val = vprops.get(prop_name, GLib.Variant("s", ""))
             invocation.return_value(GLib.Variant("(v)", (val,)))
-            return
-
-        if method_name == "Event":
-            item_id, event_id, _data, _ts = params.unpack()
+        elif method_name == "Event":
+            item_id, event_id, _data, _timestamp = parameters.unpack()
             if event_id == "clicked":
-                GLib.idle_add(self._trigger_menu_item, int(item_id))
+                self._trigger_menu_item(int(item_id))
             invocation.return_value(None)
-            return
-
-        if method_name == "EventGroup":
-            (events,) = params.unpack()
-            for item_id, event_id, _data, _ts in events:
+        elif method_name == "EventGroup":
+            (events,) = parameters.unpack()
+            for item_id, event_id, _data, _timestamp in events:
                 if event_id == "clicked":
-                    GLib.idle_add(self._trigger_menu_item, int(item_id))
+                    self._trigger_menu_item(int(item_id))
             invocation.return_value(GLib.Variant("(ai)", ([],)))
-            return
-
-        if method_name == "AboutToShow":
+        elif method_name == "AboutToShow":
             invocation.return_value(GLib.Variant("(b)", (False,)))
-            return
-
-        if method_name == "AboutToShowGroup":
+        elif method_name == "AboutToShowGroup":
             invocation.return_value(GLib.Variant("(aiai)", ([], [])))
-            return
+        else:
+            invocation.return_value(None)
 
-        invocation.return_value(None)
+    def _handle_menu_get_property(
+        self,
+        _conn: Any,
+        _sender: Any,
+        _object_path: str,
+        _interface_name: str,
+        property_name: str,
+    ) -> GLib.Variant | None:
+        props: dict[str, GLib.Variant] = {
+            "Version": GLib.Variant("u", 3),
+            "TextDirection": GLib.Variant("s", "ltr"),
+            "Status": GLib.Variant("s", "normal"),
+            "IconThemePath": GLib.Variant("as", [self._icon_theme_path]),
+        }
+        return props.get(property_name)

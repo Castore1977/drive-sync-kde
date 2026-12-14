@@ -700,6 +700,14 @@ impl SyncEngine {
                     batch.sort_by_key(|p| p.components().count());
                     let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
 
+                    let decrement_pending = |engine: &SyncEngine| {
+                        let _ = engine.pending_local_count.try_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |v| Some(v.saturating_sub(1)),
+                        );
+                    };
+
                     // 1. Prima le cartelle (o rimozioni) in ordine di profondità per garantire parent-before-child
                     let mut file_batch: Vec<PathBuf> = Vec::new();
                     for p in batch {
@@ -707,6 +715,7 @@ impl SyncEngine {
                             if let Err(e) = self.handle_local_fs_event(&p).await {
                                 error!("Errore gestione evento locale {}: {e}", p.display());
                             }
+                            decrement_pending(&self);
                         } else {
                             file_batch.push(p);
                         }
@@ -714,12 +723,22 @@ impl SyncEngine {
 
                     // 2. Poi i file fino a MAX_CONCURRENT_TRANSFERS in parallelo
                     if !file_batch.is_empty() {
+                        let done_in_batch = Arc::new(AtomicUsize::new(0));
                         stream::iter(file_batch)
                             .for_each_concurrent(MAX_CONCURRENT_TRANSFERS, |p| {
                                 let engine = Arc::clone(&self);
+                                let done_counter = Arc::clone(&done_in_batch);
                                 async move {
                                     if let Err(e) = engine.handle_local_fs_event(&p).await {
                                         error!("Errore gestione evento locale {}: {e}", p.display());
+                                    }
+                                    let _ = engine.pending_local_count.try_update(
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                        |v| Some(v.saturating_sub(1)),
+                                    );
+                                    if done_counter.fetch_add(1, Ordering::Relaxed) % 8 == 7 {
+                                        let _ = engine.events_tx.send(DaemonEvent::QueueUpdated);
                                     }
                                 }
                             })
