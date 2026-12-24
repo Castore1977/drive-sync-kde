@@ -124,6 +124,8 @@ class DriveSyncWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="DriveSync")
         self._app = app
         self.set_default_size(920, 620)
+        self.set_size_request(920, 620)
+        self.set_resizable(False)
         self.connect("close-request", self._on_close_request)
 
         self._updating_power_radios = False
