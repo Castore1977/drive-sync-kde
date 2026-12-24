@@ -143,6 +143,52 @@ class DriveSyncGnomeTests(unittest.TestCase):
         finally:
             tray.close()
 
+    def test_tray_update_emits_items_properties_updated(self) -> None:
+        emitted: list[tuple[str, str, GLib.Variant | None]] = []
+
+        class FakeConn:
+            def emit_signal(self, _dest, _path, iface, name, params) -> None:
+                emitted.append((iface, name, params))
+
+            def unregister_object(self, _reg_id) -> None:
+                pass
+
+        tray = StatusNotifierTray(
+            on_toggle_window=lambda: None,
+            on_show_window=lambda: None,
+            on_open_folder=lambda: None,
+            on_reauth=lambda: None,
+            on_power_mode=lambda _m: None,
+            on_quit=lambda: None,
+        )
+        try:
+            tray.close()
+            tray._conn = FakeConn()  # type: ignore[assignment]
+            tray.update(
+                DaemonStatus(
+                    connected=True,
+                    state="paused",
+                    detail="In pausa (batteria / risparmio)",
+                    sync_root="/tmp/drive",
+                    power_mode="auto",
+                    pending_count=2,
+                )
+            )
+            prop_signals = [
+                params for iface, name, params in emitted
+                if iface == "com.canonical.dbusmenu" and name == "ItemsPropertiesUpdated"
+            ]
+            self.assertEqual(len(prop_signals), 1)
+            assert prop_signals[0] is not None
+            updated_rows, removed_rows = prop_signals[0].unpack()
+            self.assertEqual(removed_rows, [])
+            by_id = dict(updated_rows)
+            self.assertEqual(by_id[ID_POWER_AUTO]["toggle-state"], 1)
+            self.assertEqual(by_id[ID_POWER_FORCE]["toggle-state"], 0)
+            self.assertEqual(by_id[ID_POWER_PAUSE]["toggle-state"], 0)
+        finally:
+            tray._conn = None
+
 
 if __name__ == "__main__":
     unittest.main()

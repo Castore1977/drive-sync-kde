@@ -440,6 +440,41 @@ impl StateDb {
         }
     }
 
+    pub fn list_interrupted_nodes(&self) -> Result<Vec<NodeRecord>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT drive_id, parent_drive_id, local_rel_path, name, mime_type,
+                   is_dir, is_gdoc_link, size_bytes, remote_md5, local_md5,
+                   remote_modified_time, selected, sync_state
+            FROM nodes
+            WHERE selected = 1 AND is_dir = 0 AND sync_state IN ('syncing', 'pending_down')
+            ORDER BY local_rel_path ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NodeRecord {
+                drive_id: row.get(0)?,
+                parent_drive_id: row.get(1)?,
+                local_rel_path: row.get(2)?,
+                name: row.get(3)?,
+                mime_type: row.get(4)?,
+                is_dir: row.get::<_, i64>(5)? != 0,
+                is_gdoc_link: row.get::<_, i64>(6)? != 0,
+                size_bytes: row.get(7)?,
+                remote_md5: row.get(8)?,
+                local_md5: row.get(9)?,
+                remote_modified_time: row.get(10)?,
+                selected: row.get::<_, i64>(11)? != 0,
+                sync_state: row.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn list_pending_queue(&self) -> Result<Vec<PendingQueueRow>> {
         let mut stmt = self.conn.prepare(
             "
@@ -667,6 +702,26 @@ mod tests {
         let filtered = db.list_recent_activity(1500, 10).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].rel_path, "Docs/new.pdf");
+
+        db.upsert_node(&NodeRecord {
+            drive_id: "file_stuck".to_string(),
+            parent_drive_id: Some("root".to_string()),
+            local_rel_path: "Docs/stuck.bin".to_string(),
+            name: "stuck.bin".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            is_dir: false,
+            is_gdoc_link: false,
+            size_bytes: 512,
+            remote_md5: Some("cafebabe".to_string()),
+            local_md5: None,
+            remote_modified_time: None,
+            selected: true,
+            sync_state: "syncing".to_string(),
+        })
+        .unwrap();
+        let interrupted = db.list_interrupted_nodes().unwrap();
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(interrupted[0].drive_id, "file_stuck");
 
         let _ = std::fs::remove_file(&tmp);
     }

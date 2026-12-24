@@ -167,12 +167,19 @@ async fn main() -> Result<()> {
                 .unwrap_or(paths.default_sync_root.clone());
             ensure_safe_sync_root(&sync_root)?;
 
-            let initial_override = existing_acc
+            // Ad ogni avvio/riavvio il demone torna sempre in modalità automatica (power-aware).
+            if existing_acc
                 .as_ref()
-                .and_then(|a| PowerOverride::from_str(&a.power_override_mode))
-                .unwrap_or(PowerOverride::Auto);
+                .map(|a| a.power_override_mode.as_str() != PowerOverride::Auto.as_str())
+                .unwrap_or(false)
+            {
+                let db_guard = db.lock().await;
+                if let Err(e) = db_guard.set_power_override(PowerOverride::Auto.as_str()) {
+                    warn!("Impossibile reimpostare power_override_mode su auto nel DB: {e}");
+                }
+            }
 
-            let (power, power_rx) = PowerMonitor::new(initial_override);
+            let (power, power_rx) = PowerMonitor::new(PowerOverride::Auto);
             let power = Arc::new(power);
             Arc::clone(&power).start_background_watchers().await?;
 
@@ -240,6 +247,15 @@ async fn main() -> Result<()> {
 
             start_dbus_server(Arc::clone(&engine), Arc::clone(&power), events_rx).await?;
             info!("drive-syncd avviato su {}", sync_root.display());
+
+            let recovery_engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                match recovery_engine.recover_interrupted_transfers().await {
+                    Ok(n) if n > 0 => info!("Ripristino avvio completato: {n} nodi gestiti"),
+                    Ok(_) => {}
+                    Err(e) => warn!("Errore ripristino trasferimenti interrotti: {e}"),
+                }
+            });
 
             tokio::select! {
                 res = Arc::clone(&engine).run_daemon_loop() => {

@@ -345,16 +345,21 @@ class StatusNotifierTray:
             except GLib.Error as exc:
                 LOG.debug("Failed to emit SNI signal %s: %s", signal_name, exc)
 
+        updated_props = [
+            (item_id, _variant_props(props))
+            for item_id, props in self._build_menu_items()
+            if props.get("type") != "separator"
+        ]
         try:
             self._conn.emit_signal(
                 None,
                 MENU_PATH,
                 MENU_IFACE,
-                "LayoutUpdated",
-                GLib.Variant("(ui)", (self._revision, ID_ROOT)),
+                "ItemsPropertiesUpdated",
+                GLib.Variant("(a(ia{sv})a(ias))", (updated_props, [])),
             )
         except GLib.Error as exc:
-            LOG.debug("Failed to emit LayoutUpdated: %s", exc)
+            LOG.debug("Failed to emit ItemsPropertiesUpdated: %s", exc)
 
     def _sni_status(self) -> str:
         if not self._status.connected or self._status.state in ("needs_auth", "error"):

@@ -210,8 +210,8 @@ impl SyncEngine {
         queue.push_back((root_folder.id.clone(), root_name));
 
         while let Some((parent_id, rel_dir)) = queue.pop_front() {
-            if !self.power_rx.borrow().should_sync() {
-                info!("Sync sospesa da Power Management durante scansione subtree");
+            if !self.power_rx.borrow().should_sync() || self.drive.needs_auth() {
+                info!("Sync sospesa da Power/Auth durante scansione subtree");
                 let _ = self
                     .events_tx
                     .send(DaemonEvent::GlobalStateChanged(self.global_state_label()));
@@ -219,6 +219,7 @@ impl SyncEngine {
             }
 
             let children = self.drive.list_children(&parent_id).await?;
+            let mut file_tasks: Vec<(String, String, DriveFile, String)> = Vec::new();
             for child in children {
                 let is_selected = {
                     let db = self.db.lock().await;
@@ -228,8 +229,12 @@ impl SyncEngine {
                     continue;
                 }
 
+                let rel_path = join_rel(&rel_dir, &sanitize_filename(&child.name));
+                if is_ignored_local_path(Path::new(&rel_path)) {
+                    continue;
+                }
+
                 if child.is_folder() {
-                    let rel_path = format!("{rel_dir}/{}", sanitize_filename(&child.name));
                     let full = self.sync_root.join(&rel_path);
                     self.suppress_path(&full).await;
                     tokio::fs::create_dir_all(&full).await?;
@@ -255,13 +260,144 @@ impl SyncEngine {
                     continue;
                 }
 
-                self.materialize_remote_file(&parent_id, &rel_dir, &child)
-                    .await?;
+                file_tasks.push((parent_id.clone(), rel_dir.clone(), child, rel_path));
+            }
+
+            if !file_tasks.is_empty() {
+                self.set_pending_remote(&file_tasks);
+                let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
+
+                let mut interrupted = false;
+                for chunk in file_tasks.chunks(MAX_CONCURRENT_TRANSFERS) {
+                    if !self.power_rx.borrow().should_sync() || self.drive.needs_auth() {
+                        info!("Sync subtree interrotta per pausa Power/Auth");
+                        interrupted = true;
+                        break;
+                    }
+                    stream::iter(chunk.iter().cloned())
+                        .for_each_concurrent(
+                            MAX_CONCURRENT_TRANSFERS,
+                            |(pid, rdir, file, rel_path)| async move {
+                                self.remove_pending_remote(&rel_path);
+                                if let Err(e) =
+                                    self.materialize_remote_file(&pid, &rdir, &file).await
+                                {
+                                    error!("Errore download subtree {rel_path}: {e}");
+                                }
+                            },
+                        )
+                        .await;
+                }
+
+                self.clear_pending_remote();
+                let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
+                if interrupted {
+                    break;
+                }
             }
         }
 
         let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
         Ok(())
+    }
+
+    /// Ripulisce o riprende all'avvio eventuali trasferimenti rimasti in stato `syncing`/`pending_down`
+    /// dopo un riavvio o arresto improvviso del demone.
+    pub async fn recover_interrupted_transfers(&self) -> Result<usize> {
+        let interrupted = {
+            let db = self.db.lock().await;
+            db.list_interrupted_nodes()?
+        };
+        if interrupted.is_empty() {
+            return Ok(0);
+        }
+
+        info!(
+            "Ripristino all'avvio di {} trasferimenti interrotti",
+            interrupted.len()
+        );
+        let mut recovered = 0usize;
+
+        for node in interrupted {
+            let rel_path = node.local_rel_path.clone();
+            if is_ignored_local_path(Path::new(&rel_path)) {
+                let db = self.db.lock().await;
+                db.delete_node(&node.drive_id)?;
+                info!("Rimosso nodo interrotto su percorso ignorato: {rel_path}");
+                recovered += 1;
+                continue;
+            }
+
+            let full_path = self.sync_root.join(&rel_path);
+            if full_path.exists() {
+                let md5_path = full_path.clone();
+                let local_md5 = tokio::task::spawn_blocking(move || compute_file_md5(&md5_path))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                let db = self.db.lock().await;
+                if local_md5.is_some() && local_md5.as_deref() == node.remote_md5.as_deref() {
+                    db.mark_synced(&node.drive_id, local_md5.as_deref())?;
+                    if let Some(m) = file_mtime_secs(&full_path) {
+                        let _ = db.set_local_mtime(&node.drive_id, m);
+                    }
+                    info!("Nodo interrotto già allineato in locale, marcato synced: {rel_path}");
+                } else {
+                    db.set_node_state(&node.drive_id, "pending_up")?;
+                    info!("Nodo interrotto presente in locale con hash diverso, accodato upload: {rel_path}");
+                }
+                recovered += 1;
+                continue;
+            }
+
+            if !self.power_rx.borrow().should_sync() || self.drive.needs_auth() {
+                let db = self.db.lock().await;
+                let _ = db.set_node_state(&node.drive_id, "pending_down");
+                continue;
+            }
+
+            match self.drive.get_file_metadata(&node.drive_id).await {
+                Ok(meta) if meta.trashed => {
+                    let db = self.db.lock().await;
+                    db.delete_node(&node.drive_id)?;
+                    info!("Nodo interrotto cestinato su Drive, rimosso dal DB: {rel_path}");
+                    recovered += 1;
+                }
+                Ok(meta) => {
+                    let parent_id = node
+                        .parent_drive_id
+                        .clone()
+                        .or_else(|| meta.parents.first().cloned())
+                        .unwrap_or_else(|| "root".to_string());
+                    let rel_dir = Path::new(&rel_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if let Err(e) = self.materialize_remote_file(&parent_id, &rel_dir, &meta).await {
+                        warn!("Errore ripresa download {rel_path}: {e}");
+                        let db = self.db.lock().await;
+                        let _ = db.set_node_state(&node.drive_id, "pending_down");
+                    } else {
+                        recovered += 1;
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let db = self.db.lock().await;
+                    if msg.contains("404") || msg.contains("Not Found") {
+                        db.delete_node(&node.drive_id)?;
+                        info!("Nodo interrotto non più presente su Drive (404), rimosso dal DB: {rel_path}");
+                        recovered += 1;
+                    } else {
+                        warn!("Impossibile verificare nodo interrotto {rel_path}: {e}");
+                        let _ = db.set_node_state(&node.drive_id, "pending_down");
+                    }
+                }
+            }
+        }
+
+        let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
+        Ok(recovered)
     }
 
     async fn materialize_remote_file(
@@ -471,7 +607,16 @@ impl SyncEngine {
             (folder.drive_id, folder.local_rel_path)
         };
         let children = self.drive.list_children(&parent_id).await?;
-        let files: Vec<DriveFile> = children.into_iter().filter(|c| !c.is_folder()).collect();
+        let files: Vec<DriveFile> = children
+            .into_iter()
+            .filter(|c| {
+                if c.is_folder() {
+                    return false;
+                }
+                let candidate = join_rel(&rel_dir, &sanitize_filename(&c.name));
+                !is_ignored_local_path(Path::new(&candidate))
+            })
+            .collect();
         let count = files.len();
         let results: Vec<Result<()>> = stream::iter(files)
             .map(|child| {
@@ -612,17 +757,33 @@ impl SyncEngine {
                 self.set_pending_remote(&file_tasks);
                 let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
 
-                stream::iter(file_tasks)
-                    .for_each_concurrent(MAX_CONCURRENT_TRANSFERS, |(parent_id, rel_dir, file, rel_path)| async move {
-                        self.remove_pending_remote(&rel_path);
-                        if let Err(e) = self.materialize_remote_file(&parent_id, &rel_dir, &file).await {
-                            error!("Errore download remoto {rel_path}: {e}");
-                        }
-                    })
-                    .await;
+                let mut interrupted = false;
+                for chunk in file_tasks.chunks(MAX_CONCURRENT_TRANSFERS) {
+                    if !self.power_rx.borrow().should_sync() || self.drive.needs_auth() {
+                        info!("Download remoto interrotto per pausa Power/Auth; il token verrà ripreso alla riattivazione");
+                        interrupted = true;
+                        break;
+                    }
+                    stream::iter(chunk.iter().cloned())
+                        .for_each_concurrent(
+                            MAX_CONCURRENT_TRANSFERS,
+                            |(parent_id, rel_dir, file, rel_path)| async move {
+                                self.remove_pending_remote(&rel_path);
+                                if let Err(e) =
+                                    self.materialize_remote_file(&parent_id, &rel_dir, &file).await
+                                {
+                                    error!("Errore download remoto {rel_path}: {e}");
+                                }
+                            },
+                        )
+                        .await;
+                }
 
                 self.clear_pending_remote();
                 let _ = self.events_tx.send(DaemonEvent::QueueUpdated);
+                if interrupted {
+                    break;
+                }
             }
 
             if let Some(next) = next_page {
@@ -710,7 +871,17 @@ impl SyncEngine {
 
                     // 1. Prima le cartelle (o rimozioni) in ordine di profondità per garantire parent-before-child
                     let mut file_batch: Vec<PathBuf> = Vec::new();
-                    for p in batch {
+                    let mut paused_mid_batch = false;
+                    let mut batch_iter = batch.into_iter();
+                    while let Some(p) = batch_iter.next() {
+                        if !power_rx.borrow().should_sync() || self.drive.needs_auth() {
+                            pending_fs.insert(p);
+                            for rest in batch_iter {
+                                pending_fs.insert(rest);
+                            }
+                            paused_mid_batch = true;
+                            break;
+                        }
                         if p.is_dir() || !p.exists() {
                             if let Err(e) = self.handle_local_fs_event(&p).await {
                                 error!("Errore gestione evento locale {}: {e}", p.display());
@@ -721,28 +892,45 @@ impl SyncEngine {
                         }
                     }
 
-                    // 2. Poi i file fino a MAX_CONCURRENT_TRANSFERS in parallelo
-                    if !file_batch.is_empty() {
+                    // 2. Poi i file in blocchi da MAX_CONCURRENT_TRANSFERS, verificando pausa/auth tra un blocco e l'altro
+                    if paused_mid_batch {
+                        for p in file_batch {
+                            pending_fs.insert(p);
+                        }
+                    } else if !file_batch.is_empty() {
                         let done_in_batch = Arc::new(AtomicUsize::new(0));
-                        stream::iter(file_batch)
-                            .for_each_concurrent(MAX_CONCURRENT_TRANSFERS, |p| {
-                                let engine = Arc::clone(&self);
-                                let done_counter = Arc::clone(&done_in_batch);
-                                async move {
-                                    if let Err(e) = engine.handle_local_fs_event(&p).await {
-                                        error!("Errore gestione evento locale {}: {e}", p.display());
-                                    }
-                                    let _ = engine.pending_local_count.try_update(
-                                        Ordering::Relaxed,
-                                        Ordering::Relaxed,
-                                        |v| Some(v.saturating_sub(1)),
-                                    );
-                                    if done_counter.fetch_add(1, Ordering::Relaxed) % 8 == 7 {
-                                        let _ = engine.events_tx.send(DaemonEvent::QueueUpdated);
-                                    }
+                        let mut idx = 0usize;
+                        while idx < file_batch.len() {
+                            if !power_rx.borrow().should_sync() || self.drive.needs_auth() {
+                                for rest in &file_batch[idx..] {
+                                    pending_fs.insert(rest.clone());
                                 }
-                            })
-                            .await;
+                                break;
+                            }
+                            let end = (idx + MAX_CONCURRENT_TRANSFERS).min(file_batch.len());
+                            let chunk: Vec<PathBuf> = file_batch[idx..end].to_vec();
+                            idx = end;
+
+                            stream::iter(chunk)
+                                .for_each_concurrent(MAX_CONCURRENT_TRANSFERS, |p| {
+                                    let engine = Arc::clone(&self);
+                                    let done_counter = Arc::clone(&done_in_batch);
+                                    async move {
+                                        if let Err(e) = engine.handle_local_fs_event(&p).await {
+                                            error!("Errore gestione evento locale {}: {e}", p.display());
+                                        }
+                                        let _ = engine.pending_local_count.try_update(
+                                            Ordering::Relaxed,
+                                            Ordering::Relaxed,
+                                            |v| Some(v.saturating_sub(1)),
+                                        );
+                                        if done_counter.fetch_add(1, Ordering::Relaxed) % 8 == 7 {
+                                            let _ = engine.events_tx.send(DaemonEvent::QueueUpdated);
+                                        }
+                                    }
+                                })
+                                .await;
+                        }
                     }
 
                     self.update_pending_snapshot(&pending_fs, &reconcile_queue);
@@ -1299,6 +1487,7 @@ mod tests {
         assert!(is_ignored_local_path(Path::new("/home/user/Drive/Proj/.venv/lib/python3.11/site-packages/a.py")));
         assert!(is_ignored_local_path(Path::new("Proj/__pycache__/mod.cpython-311.pyc")));
         assert!(is_ignored_local_path(Path::new("Proj/node_modules/pkg/index.js")));
+        assert!(is_ignored_local_path(Path::new("Proj/.git")));
         assert!(is_ignored_local_path(Path::new("Proj/.git/objects/ab/123")));
         assert!(is_ignored_local_path(Path::new("Doc/file.gdsheet")));
         assert!(is_ignored_local_path(Path::new("Doc/file.drivesync.tmp")));
